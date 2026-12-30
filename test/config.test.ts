@@ -26,6 +26,18 @@ describe("parseDurationMs", () => {
     expect(parseDurationMs("5x")).toBeUndefined();
     expect(parseDurationMs(null)).toBeUndefined();
   });
+
+  test("rejects non-finite, negative and non-string/number values", () => {
+    expect(parseDurationMs(Number.NaN)).toBeUndefined();
+    expect(parseDurationMs(Infinity)).toBeUndefined();
+    expect(parseDurationMs(-Infinity)).toBeUndefined();
+    expect(parseDurationMs(-5)).toBeUndefined();
+    expect(parseDurationMs("-5s")).toBeUndefined();
+    expect(parseDurationMs(undefined)).toBeUndefined();
+    expect(parseDurationMs(null)).toBeUndefined();
+    expect(parseDurationMs(true)).toBeUndefined();
+    expect(parseDurationMs({})).toBeUndefined();
+  });
 });
 
 describe("normalizeConfig", () => {
@@ -92,21 +104,159 @@ describe("normalizeConfig", () => {
     });
     expect(normalizeConfig({ ...base, webhook: { port: 4100, path: "/" } }).webhook).toMatchObject({ path: "/" });
     expect(normalizeConfig({ ...base, webhook: false }).webhook).toBe(false);
+    expect(normalizeConfig({ ...base, webhook: { port: 65535 } }).webhook).toMatchObject({ port: 65535 });
+  });
+
+  test("treats labels case-insensitively for without and stopLabel checks", () => {
+    expect(() =>
+      normalizeConfig({
+        repo: "o/r",
+        rules: [{ on: "issue", label: "building", agent: "builder", without: ["BUILDING"] }],
+      }),
+    ).toThrow(ConfigError);
+    expect(() =>
+      normalizeConfig({
+        repo: "o/r",
+        rules: [{ on: "issue", label: "building", agent: "builder", without: ["BUILDING"] }],
+      }),
+    ).toThrow(/must not contain the rule's own label/);
+
+    expect(() =>
+      normalizeConfig({
+        repo: "o/r",
+        stopLabel: "Stop-All",
+        rules: [{ on: "issue", label: "STOP-ALL", agent: "builder" }],
+      }),
+    ).toThrow(/must not be the same as stopLabel/);
+
+    const c = normalizeConfig({
+      repo: "o/r",
+      stopLabel: false,
+      rules: [{ on: "issue", label: "stop-all", agent: "builder" }],
+    });
+    expect(c.stopLabel).toBe(false);
+    expect(c.rules[0].label).toBe("stop-all");
+  });
+
+  test("de-duplicates without labels case-insensitively, keeping first spelling", () => {
+    const c = normalizeConfig({
+      ...base,
+      rules: [
+        {
+          on: "issue",
+          label: "building",
+          agent: "builder",
+          without: ["Needs-Fix", "needs-fix", "HOLD", "hold"],
+        },
+      ],
+    });
+    expect(c.rules[0].without).toEqual(["Needs-Fix", "HOLD"]);
+    expect(c.rules[0].id).toBe("issue-building-builder-without-needs-fix-hold");
+  });
+
+  test("validates apiBase: https by default, loopback http allowed", () => {
+    expect(normalizeConfig(base).apiBase).toBe("https://api.github.com");
+    expect(normalizeConfig({ ...base, apiBase: "https://ghe.example.com/api/v3///" }).apiBase).toBe(
+      "https://ghe.example.com/api/v3",
+    );
+    expect(normalizeConfig({ ...base, apiBase: "http://127.0.0.1:1234" }).apiBase).toBe("http://127.0.0.1:1234");
+    expect(normalizeConfig({ ...base, apiBase: "http://localhost:1234/" }).apiBase).toBe("http://localhost:1234");
+    expect(normalizeConfig({ ...base, apiBase: "http://[::1]:1234" }).apiBase).toBe("http://[::1]:1234");
+  });
+
+  test("caps poll durations at 24 hours", () => {
+    expect(normalizeConfig({ ...base, poll: "24h" }).pollMs).toBe(86_400_000);
+    expect(normalizeConfig({ ...base, poll: false }).pollMs).toBe(false);
+    expect(() => normalizeConfig({ ...base, poll: "25h" })).toThrow(/at most 24 hours/);
+    expect(() => normalizeConfig({ ...base, poll: 90_000 })).toThrow(/at most 24 hours/);
+  });
+
+  test("validates prompts and preserves valid text verbatim", () => {
+    const prompt = "  Build carefully.\n\nKeep details.  ";
+    const c = normalizeConfig({
+      ...base,
+      rules: [{ on: "issue", label: "building", agent: "builder", prompt }],
+    });
+    expect(c.rules[0].prompt).toBe(prompt);
+  });
+
+  test("stopLabel null disables like false", () => {
+    const c = normalizeConfig({ ...base, stopLabel: null });
+    expect(c.stopLabel).toBe(false);
+    const same = normalizeConfig({
+      repo: "o/r",
+      stopLabel: null,
+      rules: [{ on: "issue", label: "stop-all", agent: "builder" }],
+    });
+    expect(same.stopLabel).toBe(false);
+  });
+
+  test("accepts a custom tokenEnv", () => {
+    expect(normalizeConfig({ ...base, tokenEnv: "MY_GITHUB_TOKEN" }).tokenEnv).toBe("MY_GITHUB_TOKEN");
+    expect(normalizeConfig({ ...base, tokenEnv: "  MY_TOKEN  " }).tokenEnv).toBe("MY_TOKEN");
+  });
+
+  test("derived ids stay non-empty and valid for symbol-only names", () => {
+    const c = normalizeConfig({
+      repo: "o/r",
+      rules: [
+        { on: "issue", label: "!!!", agent: "???" },
+        { on: "pull_request", label: "---", agent: "***" },
+      ],
+    });
+    expect(c.rules.map((r) => r.id)).toEqual(["issue-x-x", "pr-x-x"]);
+    for (const r of c.rules) {
+      expect(r.id.length).toBeGreaterThan(0);
+      expect(r.id).toMatch(/^[A-Za-z0-9][A-Za-z0-9._-]*$/);
+    }
   });
 
   test("rejects bad input with a specific message", () => {
     const cases: Array<[unknown, RegExp]> = [
       [undefined, /no options/],
+      [null, /no options/],
+      ["hi", /options must be an object/],
       [{}, /repo must be a non-empty string/],
       [{ repo: "nope", rules: base.rules }, /owner\/name/],
       [{ repo: "o/r" }, /rules must be a non-empty array/],
       [{ repo: "o/r", rules: [] }, /rules must be a non-empty array/],
       [{ repo: "o/r", rules: base.rules, bogus: 1 }, /unknown option "bogus"/],
       [{ repo: "o/r", rules: [{ on: "discussion", label: "x", agent: "y" }] }, /on must be "issue" or "pull_request"/],
+      [{ repo: "o/r", rules: [{ on: "issue", label: "   ", agent: "y" }] }, /label must be a non-empty string/],
       [{ repo: "o/r", rules: [{ on: "issue", label: "x" }] }, /agent must be a non-empty string/],
       [{ repo: "o/r", rules: [{ on: "issue", label: "x", agent: "y", color: "red" }] }, /unknown option "color"/],
       [{ repo: "o/r", rules: [{ on: "issue", label: "x", agent: "y", without: "z" }] }, /without must be an array/],
+      [
+        { repo: "o/r", rules: [{ on: "issue", label: "x", agent: "y", without: ["   "] }] },
+        /without\[0\] must be a non-empty string/,
+      ],
       [{ repo: "o/r", rules: [{ on: "issue", label: "x", agent: "y", without: ["x"] }] }, /must not contain the rule's own label/],
+      [
+        { repo: "o/r", rules: [{ on: "issue", label: "building", agent: "y", without: ["BUILDING"] }] },
+        /must not contain the rule's own label/,
+      ],
+      [{ repo: "o/r", rules: [{ on: "issue", label: "x", agent: "y", prompt: "" }] }, /prompt must be a non-empty string/],
+      [
+        { repo: "o/r", rules: [{ on: "issue", label: "x", agent: "y", prompt: "   \n\t" }] },
+        /prompt must be a non-empty string/,
+      ],
+      [
+        { repo: "o/r", rules: [{ on: "issue", label: "x", agent: "y", prompt: 42 }] },
+        /prompt must be a non-empty string/,
+      ],
+      [
+        { repo: "o/r", rules: [{ on: "issue", label: "x", agent: "y", worktree: "yes" }] },
+        /worktree must be true or false/,
+      ],
+      [
+        { repo: "o/r", rules: [{ on: "issue", label: "x", agent: "y", includeDrafts: 1 }] },
+        /includeDrafts must be true or false/,
+      ],
+      [
+        { repo: "o/r", rules: [{ on: "issue", label: "x", agent: "y", includeForks: "true" }] },
+        /includeForks must be true or false/,
+      ],
+      [{ ...base, worktree: "yes" }, /worktree must be true or false/],
       [{ repo: "o/r", rules: [{ on: "issue", label: "x", agent: "y", id: "bad id" }] }, /may only use letters/],
       [
         {
@@ -118,13 +268,47 @@ describe("normalizeConfig", () => {
         },
         /used by another rule/,
       ],
+      [
+        {
+          repo: "o/r",
+          rules: [
+            { on: "issue", label: "x", agent: "y" },
+            { on: "issue", label: "z", agent: "y", id: "issue-x-y" },
+          ],
+        },
+        /used by another rule/,
+      ],
+      [
+        {
+          repo: "o/r",
+          stopLabel: "stop-all",
+          rules: [{ on: "issue", label: "STOP-ALL", agent: "y" }],
+        },
+        /must not be the same as stopLabel/,
+      ],
       [{ ...base, poll: "1s" }, /at least 5 seconds/],
       [{ ...base, poll: "sometimes" }, /poll must be a duration/],
+      [{ ...base, poll: "25h" }, /at most 24 hours/],
+      [{ ...base, poll: 90_000 }, /at most 24 hours/],
       [{ ...base, maxConcurrent: 0 }, /whole number of at least 1/],
       [{ ...base, maxConcurrent: 1.5 }, /whole number of at least 1/],
+      [{ ...base, maxConcurrent: "2" }, /whole number of at least 1/],
       [{ ...base, existing: "maybe" }, /existing must be "ignore" or "trigger"/],
       [{ ...base, stopLabel: "" }, /stopLabel must be a non-empty string/],
+      [{ ...base, stopLabel: true }, /stopLabel must be a non-empty string/],
+      [{ ...base, tokenEnv: "" }, /tokenEnv must be a non-empty string/],
+      [{ ...base, tokenEnv: 123 }, /tokenEnv must be a non-empty string/],
+      [{ ...base, apiBase: "http://example.com" }, /must use https/],
+      [{ ...base, apiBase: "not a url" }, /apiBase must be a URL/],
+      [{ ...base, apiBase: 123 }, /apiBase must be a non-empty string/],
+      [{ ...base, apiBase: "   " }, /apiBase must be a non-empty string/],
+      [{ ...base, webhook: true }, /webhook must be an object/],
       [{ ...base, webhook: { port: 0 } }, /webhook.port/],
+      [{ ...base, webhook: { port: 1.5 } }, /webhook.port/],
+      [{ ...base, webhook: { port: -1 } }, /webhook.port/],
+      [{ ...base, webhook: { port: 65536 } }, /webhook.port/],
+      [{ ...base, webhook: { port: "4100" } }, /webhook.port/],
+      [{ ...base, webhook: { port: Number.NaN } }, /webhook.port/],
       [{ ...base, webhook: { port: 4100, path: "github" } }, /webhook.path must start with/],
       [{ ...base, webhook: { port: 4100, nope: true } }, /unknown option "nope"/],
     ];

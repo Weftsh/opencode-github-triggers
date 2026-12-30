@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { basename } from "node:path";
 import { Plugin } from "@opencode/plugin";
@@ -12,6 +12,9 @@ import { closeServer, startWebhookServer } from "./webhook.ts";
 type Ctx = Plugin.Context;
 
 const PREFIX = "[github-triggers]";
+
+/** Cleanup functions of the instances active in this process, keyed by real directory. */
+const active = new Map<string, () => Promise<void>>();
 
 function log(level: LogLevel, message: string): void {
   if (level === "debug" && !process.env.GITHUB_TRIGGERS_DEBUG) return;
@@ -40,20 +43,32 @@ export function isCanonicalLocation(ctx: Pick<Ctx, "location">): boolean {
   return real(ctx.location.directory) === real(ctx.location.project.canonical);
 }
 
-function resolveToken(config: Config): string | undefined {
+/**
+ * Storage is shared by every instance of a plugin id on the server, so state keys name the
+ * project and repository they belong to.
+ */
+export function stateKey(projectID: string, repo: string): string {
+  return `state:${projectID}:${repo.toLowerCase()}`;
+}
+
+export function worktreeKey(projectID: string, repo: string): string {
+  return `worktrees:${projectID}:${repo.toLowerCase()}`;
+}
+
+export function resolveToken(config: Config): Promise<string | undefined> {
   const fromEnv = process.env[config.tokenEnv]?.trim();
-  if (fromEnv) return fromEnv;
-  try {
-    const fromGh = execFileSync("gh", ["auth", "token"], {
-      encoding: "utf8",
-      timeout: 5000,
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
-    if (fromGh) return fromGh;
-  } catch {
-    // gh is not installed or not signed in; the env var is the documented path.
-  }
-  return undefined;
+  if (fromEnv) return Promise.resolve(fromEnv);
+  return new Promise((resolve) => {
+    execFile(
+      "gh",
+      ["auth", "token"],
+      { encoding: "utf8", timeout: 5000, killSignal: "SIGKILL" },
+      (error, stdout) => {
+        const fromGh = !error && typeof stdout === "string" ? stdout.trim() : "";
+        resolve(fromGh || undefined);
+      },
+    );
+  });
 }
 
 /** Read a timestamp that may arrive as epoch milliseconds, an ISO string, a Date or a DateTime. */
@@ -63,10 +78,18 @@ export function toMillis(value: unknown): number | undefined {
     const parsed = Date.parse(value);
     return Number.isNaN(parsed) ? undefined : parsed;
   }
-  if (value instanceof Date) return value.getTime();
+  if (value instanceof Date) {
+    const time = value.getTime();
+    return Number.isFinite(time) ? time : undefined;
+  }
   if (value && typeof value === "object") {
-    const epoch = (value as { epochMillis?: unknown }).epochMillis;
-    if (typeof epoch === "number" && Number.isFinite(epoch)) return epoch;
+    const candidate = value as { epochMillis?: unknown; epochMilliseconds?: unknown };
+    if (typeof candidate.epochMillis === "number" && Number.isFinite(candidate.epochMillis)) {
+      return candidate.epochMillis;
+    }
+    if (typeof candidate.epochMilliseconds === "number" && Number.isFinite(candidate.epochMilliseconds)) {
+      return candidate.epochMilliseconds;
+    }
   }
   return undefined;
 }
@@ -82,6 +105,42 @@ export function isSessionRunning(session: { time?: { busy?: unknown; idle?: unkn
   return idle === undefined || busy > idle;
 }
 
+export function isMissingSessionError(error: unknown): boolean {
+  if (error && typeof error === "object") {
+    const e = error as { status?: unknown; _tag?: unknown; name?: unknown };
+    if (e.status === 404) return true;
+    for (const candidate of [e._tag, e.name]) {
+      if (typeof candidate === "string" && /notfound/i.test(candidate)) return true;
+    }
+  }
+  return /not\s*found|notfound|sessionnotfound/i.test(message(error));
+}
+
+const defaultSleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * `session.prompt` returns once the prompt has been accepted, and the execution's `busy` mark is
+ * written a moment later. Wait briefly for that mark so an immediate poll cannot mistake the new
+ * session for an idle one and start more work than allowed.
+ */
+export async function waitForExecutionStart(
+  get: () => Promise<{ time?: { busy?: unknown } }>,
+  timeoutMs = 1000,
+  sleep: (ms: number) => Promise<void> = defaultSleep,
+  stepMs = 25,
+): Promise<void> {
+  const attempts = Math.max(1, Math.ceil(timeoutMs / stepMs));
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    try {
+      const session = await get();
+      if (session?.time?.busy !== undefined) return;
+    } catch {
+      return;
+    }
+    if (attempt < attempts - 1) await sleep(stepMs);
+  }
+}
+
 function shorten(text: string, max: number): string {
   const oneLine = text.replace(/\s+/g, " ").trim();
   return oneLine.length <= max ? oneLine : `${oneLine.slice(0, max - 1)}…`;
@@ -93,25 +152,73 @@ export function worktreeName(rule: Rule, item: Pick<Item, "kind" | "number">): s
   return clean.slice(0, 60);
 }
 
-async function directoryFor(ctx: Ctx, projectID: string, repoDir: string, rule: Rule, item: Item): Promise<string> {
+async function readWorktreeMap(ctx: Ctx, key: string): Promise<Record<string, string>> {
+  try {
+    const raw = await ctx.storage.get(key);
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      const map: Record<string, string> = {};
+      for (const [name, directory] of Object.entries(raw as Record<string, unknown>)) {
+        if (typeof directory === "string") map[name] = directory;
+      }
+      return map;
+    }
+  } catch (error) {
+    log("warn", `could not read saved worktree directories: ${message(error)}`);
+  }
+  return {};
+}
+
+async function directoryFor(
+  ctx: Ctx,
+  projectID: string,
+  repoDir: string,
+  rule: Rule,
+  item: Item,
+  key: string,
+): Promise<string> {
   if (!rule.worktree) return repoDir;
   const name = worktreeName(rule, item);
-  const entries = await ctx.worktree.list({ projectID });
-  const existing = entries.find((entry) => basename(entry.directory) === name && existsSync(entry.directory));
-  if (existing) return existing.directory;
+  const map = await readWorktreeMap(ctx, key);
+  const saved = map[name];
+  if (saved && existsSync(saved)) return saved;
+
+  const remember = async (directory: string): Promise<void> => {
+    map[name] = directory;
+    try {
+      await ctx.storage.set(key, map);
+    } catch (error) {
+      log("warn", `could not save worktree directory for ${name}: ${message(error)}`);
+    }
+  };
+
+  try {
+    const entries = await ctx.worktree.list({ projectID });
+    const existing = entries.find((entry) => basename(entry.directory) === name && existsSync(entry.directory));
+    if (existing) {
+      await remember(existing.directory);
+      return existing.directory;
+    }
+  } catch (error) {
+    log("warn", `could not list worktrees: ${message(error)}`);
+  }
+
   const created = await ctx.worktree.create({ projectID, name });
+  await remember(created.directory);
   return created.directory;
 }
 
-function makeRunner(ctx: Ctx, config: Config, repoDir: string) {
-  const projectID = ctx.location.project.id;
+function makeRunner(ctx: Ctx, config: Config, repoDir: string, projectID: string) {
+  const worktrees = worktreeKey(projectID, config.repo);
   return {
     async isRunning(sessionID: string): Promise<boolean> {
       try {
         const session = await ctx.session.get({ sessionID });
         return isSessionRunning(session as { time?: { busy?: unknown; idle?: unknown } });
-      } catch {
-        return false;
+      } catch (error) {
+        if (isMissingSessionError(error)) return false;
+        // Fail closed: an unreadable session might still be working.
+        log("warn", `could not read session ${sessionID}: ${message(error)}; treating it as running`);
+        return true;
       }
     },
 
@@ -121,7 +228,7 @@ function makeRunner(ctx: Ctx, config: Config, repoDir: string) {
       if (!agents.data.some((agent) => agent.id === rule.agent)) {
         throw new Error(`agent "${rule.agent}" is not configured for this project`);
       }
-      const directory = await directoryFor(ctx, projectID, repoDir, rule, item);
+      const directory = await directoryFor(ctx, projectID, repoDir, rule, item, worktrees);
       const text = renderPrompt(rule.prompt ?? DEFAULT_PROMPT, promptVars({ repo: config.repo, rule, item, directory }));
       const title = `[gh ${item.kind === "issue" ? "issue" : "PR"} #${item.number}] ${rule.agent}: ${shorten(item.title, 80)}`;
       const session = await ctx.session.create({
@@ -139,22 +246,28 @@ function makeRunner(ctx: Ctx, config: Config, repoDir: string) {
       });
       try {
         await ctx.session.prompt({ sessionID: session.id, text });
+        await waitForExecutionStart(() => ctx.session.get({ sessionID: session.id }));
       } catch (error) {
-        return { sessionID: session.id, directory, promptError: message(error) };
+        try {
+          await ctx.session.remove({ sessionID: session.id });
+        } catch {
+          // The session may already be gone; the start still failed.
+        }
+        throw new Error(`sending the prompt failed: ${message(error)}`);
       }
       return { sessionID: session.id, directory };
     },
   };
 }
 
-function makeStore(ctx: Ctx) {
+function makeStore(ctx: Ctx, key: string) {
   return {
     async load(): Promise<State | undefined> {
-      const raw = await ctx.storage.get("state");
+      const raw = await ctx.storage.get(key);
       return raw as unknown as State | undefined;
     },
     async save(state: State): Promise<void> {
-      await ctx.storage.set("state", state as unknown as Parameters<Ctx["storage"]["set"]>[1]);
+      await ctx.storage.set(key, state as unknown as Parameters<Ctx["storage"]["set"]>[1]);
     },
   };
 }
@@ -164,6 +277,13 @@ export default Plugin.define({
 
   async setup(ctx) {
     if (!isCanonicalLocation(ctx)) return;
+    const canonical = real(ctx.location.directory);
+
+    const previous = active.get(canonical);
+    if (previous) {
+      log("info", `replacing the previous plugin instance for ${canonical}`);
+      await previous();
+    }
 
     let config: Config;
     try {
@@ -173,18 +293,19 @@ export default Plugin.define({
       return;
     }
 
-    const token = resolveToken(config);
+    const token = await resolveToken(config);
     if (!token) {
       log("error", `no GitHub token found; set ${config.tokenEnv} in the server environment`);
       return;
     }
 
+    const projectID = ctx.location.project.id;
     const repoDir = ctx.location.directory;
     const engine = new Engine({
       config,
       github: new GitHubClient(config.repo, token, config.apiBase),
-      store: makeStore(ctx),
-      runner: makeRunner(ctx, config, repoDir),
+      store: makeStore(ctx, stateKey(projectID, config.repo)),
+      runner: makeRunner(ctx, config, repoDir, projectID),
       now: () => Date.now(),
       log,
     });
@@ -220,9 +341,12 @@ export default Plugin.define({
     // deadlock the server. Poll in the background; setup returns its cleanup straight away.
     void engine.start().catch((error) => log("error", `engine stopped unexpectedly: ${message(error)}`));
 
-    return async () => {
+    const cleanup: () => Promise<void> = async () => {
       await engine.stop();
       if (server) await closeServer(server);
+      if (active.get(canonical) === cleanup) active.delete(canonical);
     };
+    active.set(canonical, cleanup);
+    return cleanup;
   },
 });
