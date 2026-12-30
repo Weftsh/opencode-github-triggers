@@ -497,6 +497,7 @@ async function setupInstance(ctx: Ctx, canonical: string): Promise<Cleanup | und
     await stopAccepting();
     if (options?.full) {
       await engine.stop("full");
+      if (idlePromise) await idlePromise;
       if (idlePromise && shared.settling.get(canonical) === idlePromise) shared.settling.delete(canonical);
     } else {
       await engine.stop("bounded");
@@ -508,7 +509,10 @@ async function setupInstance(ctx: Ctx, canonical: string): Promise<Cleanup | und
       // Stop polling and register the active poll's completion before awaiting anything, so a
       // setup that runs while cleanup is still waiting still sees the old poll.
       engine.beginStop();
-      idlePromise = engine.whenIdle();
+      // Chain onto any settling poll from an earlier instance: a reload that has not polled yet
+      // must not replace the pending promise of one that is still finishing a slow start.
+      const previousSettling = shared.settling.get(canonical);
+      idlePromise = Promise.all([previousSettling, engine.whenIdle()]).then(() => {});
       shared.settling.set(canonical, idlePromise);
       eventController.abort();
       stopAcceptingPromise = (async () => {

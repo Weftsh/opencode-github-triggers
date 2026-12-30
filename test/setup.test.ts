@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import plugin, {
   applyExecutionEvent,
   createStore,
@@ -1219,6 +1220,114 @@ describe("plugin setup integration", () => {
       await oldCleanup;
       await cleanup2?.({ full: true });
       await cleanup1?.({ full: true });
+      env.restore();
+    }
+  });
+  test("two reloads during one slow start still produce one session", async () => {
+    const env = createEnv({
+      plugin: issueOptions("Weftsh/mill", {
+        maxConcurrent: 1,
+        rules: [{ on: "issue", label: "building", agent: "builder", worktree: false }],
+      }),
+    });
+    env.setIssues([rawIssue(9, ["building"])]);
+    env.setPulls([]);
+    env.sessionIds.push("ses_A");
+    const promptGate = deferred<void>();
+    let promptCalls = 0;
+    env.setSessionPrompt(async () => {
+      promptCalls++;
+      if (promptCalls === 1) await promptGate.promise;
+    });
+    let cleanupA: SetupCleanup | undefined;
+    let cleanupB: SetupCleanup | undefined;
+    let cleanupC: SetupCleanup | undefined;
+    try {
+      cleanupA = (await plugin.setup(env.ctx as never)) ?? undefined;
+      expect(cleanupA).toBeDefined();
+      await waitFor(() => promptCalls === 1);
+
+      // Reload 1 while A's prompt is still in flight; its cleanup uses the bounded wait.
+      const cleanupAFirst = Promise.resolve(cleanupA!());
+      cleanupB = (await plugin.setup(env.ctx as never)) ?? undefined;
+      expect(cleanupB).toBeDefined();
+      for (let i = 0; i < 5; i++) await flush();
+
+      // Reload 2 before A's poll has finished: B's engine never polled, so its settling
+      // promise must still chain onto A's pending one.
+      await cleanupB!();
+      cleanupC = (await plugin.setup(env.ctx as never)) ?? undefined;
+      expect(cleanupC).toBeDefined();
+      for (let i = 0; i < 5; i++) await flush();
+      expect(env.calls.sessionCreate).toHaveLength(1);
+
+      promptGate.resolve();
+      await cleanupAFirst;
+      await waitFor(() => {
+        const saved = env.storageMap.get(env.key) as State | undefined;
+        return saved?.runs["issue-building-builder/issue/9"]?.status === "started";
+      });
+      for (let i = 0; i < 10; i++) await flush();
+
+      expect(env.calls.sessionCreate).toHaveLength(1);
+      expect(env.calls.sessionPrompt).toHaveLength(1);
+      const saved = env.storageMap.get(env.key) as State;
+      expect(saved.runs["issue-building-builder/issue/9"]?.sessionID).toBe("ses_A");
+    } finally {
+      promptGate.resolve();
+      await cleanupC?.({ full: true });
+      await cleanupB?.({ full: true });
+      await cleanupA?.({ full: true });
+      env.restore();
+    }
+  });
+
+  test("a second copy of the plugin module shares running sessions (upgrade)", async () => {
+    const env = createEnv({
+      plugin: issueOptions("Weftsh/mill", {
+        maxConcurrent: 1,
+        rules: [{ on: "issue", label: "building", agent: "builder", worktree: false }],
+      }),
+    });
+    env.setIssues([rawIssue(9, ["building"])]);
+    env.setPulls([]);
+    env.sessionIds.push("ses_A");
+    env.setSessionGet(({ sessionID }) => ({
+      id: sessionID,
+      projectID: env.projectId,
+      time: { created: 1, busy: 2, idle: 1 },
+    }));
+    const repoRoot = resolve(import.meta.dir, "..");
+    const copyRoot = mkdtempSync(join(repoRoot, ".upgrade-test-"));
+    let cleanup1: SetupCleanup | undefined;
+    let cleanup2: SetupCleanup | undefined;
+    try {
+      cleanup1 = (await plugin.setup(env.ctx as never)) ?? undefined;
+      expect(cleanup1).toBeDefined();
+      await waitFor(() => {
+        const saved = env.storageMap.get(env.key) as State | undefined;
+        return saved?.runs["issue-building-builder/issue/9"]?.status === "started";
+      });
+      expect(env.calls.sessionCreate).toHaveLength(1);
+
+      cpSync(join(repoRoot, "src"), join(copyRoot, "src"), { recursive: true });
+      const copied = (await import(pathToFileURL(join(copyRoot, "src", "index.ts")).href)) as {
+        default: typeof plugin;
+      };
+      env.setIssues([rawIssue(9, ["building"]), rawIssue(10, ["building"])]);
+      cleanup2 = (await copied.default.setup(env.ctx as never)) ?? undefined;
+      expect(cleanup2).toBeDefined();
+      await waitFor(() => env.calls.fetchUrls.length >= 4);
+      for (let i = 0; i < 10; i++) await flush();
+
+      expect(env.calls.sessionCreate).toHaveLength(1);
+      const saved = env.storageMap.get(env.key) as State;
+      expect(saved.runs["issue-building-builder/issue/9"]?.sessionID).toBe("ses_A");
+      expect(saved.runs["issue-building-builder/issue/10"]).toBeUndefined();
+    } finally {
+      await cleanup2?.({ full: true });
+      await cleanup1?.({ full: true });
+      rmSync(copyRoot, { recursive: true, force: true });
       env.restore();
     }
   });});
