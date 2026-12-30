@@ -1,0 +1,22 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "opencode-github-triggers",
+      "options": {
+        "repo": "your-org/your-repo",
+        "rules": [
+          {
+            "on": "pull_request",
+            "label": "needs-review",
+            "without": ["hold"],
+            "agent": "reviewer",
+            "prompt": "Review pull request #{{number}} at {{url}} (head {{sha}}). Report findings; do not push changes."
+          }
+        ],
+        "poll": "60s",
+        "maxConcurrent": 1
+      }
+    }
+  ]
+}

@@ -1,0 +1,60 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "opencode-github-triggers",
+      "options": {
+        "repo": "your-org/your-repo",
+        "poll": "60s",
+        "maxConcurrent": 1,
+        "stopLabel": "stop-all",
+        "existing": "trigger",
+        "webhook": {
+          "port": 4100,
+          "host": "127.0.0.1",
+          "path": "/github",
+          "secretEnv": "GITHUB_WEBHOOK_SECRET"
+        },
+        "rules": [
+          {
+            "id": "issue-check",
+            "on": "issue",
+            "label": "needs-check",
+            "without": ["hold", "needs-human"],
+            "agent": "issue-checker"
+          },
+          {
+            "id": "issue-build",
+            "on": "issue",
+            "label": "agent-ready",
+            "without": ["hold", "needs-human"],
+            "agent": "builder",
+            "worktree": true
+          },
+          {
+            "id": "pr-review",
+            "on": "pull_request",
+            "label": "needs-qa",
+            "without": ["hold", "needs-fix", "needs-human", "review-pass", "qa-pass"],
+            "agent": "reviewer"
+          },
+          {
+            "id": "pr-qa",
+            "on": "pull_request",
+            "label": "needs-qa",
+            "without": ["hold", "needs-fix", "needs-human", "review-pass", "qa-pass"],
+            "agent": "qa"
+          },
+          {
+            "id": "pr-fix",
+            "on": "pull_request",
+            "label": "needs-fix",
+            "without": ["hold", "needs-human"],
+            "agent": "fixer",
+            "worktree": true
+          }
+        ]
+      }
+    }
+  ]
+}

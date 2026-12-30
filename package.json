@@ -1,0 +1,45 @@
+{
+  "name": "opencode-github-triggers",
+  "version": "0.1.0",
+  "description": "Start OpenCode agents when GitHub issues or pull requests get a label. Polls GitHub and accepts webhooks.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Weftsh/opencode-github-triggers.git"
+  },
+  "homepage": "https://github.com/Weftsh/opencode-github-triggers#readme",
+  "bugs": {
+    "url": "https://github.com/Weftsh/opencode-github-triggers/issues"
+  },
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "examples",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "github",
+    "webhook",
+    "labels",
+    "agents",
+    "automation"
+  ],
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.7.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.5.0",
+    "@types/node": "^20.19.0",
+    "typescript": "^7.1.2"
+  }
+}
