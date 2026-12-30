@@ -1,4 +1,4 @@
-import type { Config, Kind, Rule, WebhookConfig } from "./types.ts";
+import type { Config, JobHookConfig, Kind, Rule, WebhookConfig } from "./types.ts";
 
 export class ConfigError extends Error {}
 
@@ -11,6 +11,7 @@ const TOP_KEYS = new Set([
   "existing",
   "worktree",
   "webhook",
+  "jobHook",
   "tokenEnv",
   "apiBase",
 ]);
@@ -28,6 +29,11 @@ const RULE_KEYS = new Set([
 ]);
 
 const WEBHOOK_KEYS = new Set(["port", "host", "path", "secretEnv"]);
+
+const JOB_HOOK_KEYS = new Set(["url", "tokenEnv", "timeoutMs"]);
+
+const JOB_HOOK_MIN_TIMEOUT_MS = 100;
+const JOB_HOOK_MAX_TIMEOUT_MS = 120_000;
 
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -166,6 +172,33 @@ function isLoopback(hostname: string): boolean {
   return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]" || hostname === "::1";
 }
 
+function normalizeJobHook(raw: unknown): JobHookConfig | false {
+  if (raw === undefined || raw === false) return false;
+  const obj = record(raw, "jobHook");
+  checkKeys(obj, JOB_HOOK_KEYS, "jobHook");
+  const url = text(obj.url, "jobHook.url");
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    fail("jobHook.url must be an absolute http(s) URL");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    fail("jobHook.url must be an absolute http(s) URL");
+  }
+  const tokenEnv = obj.tokenEnv === undefined ? "FACTORY_HOOK_TOKEN" : text(obj.tokenEnv, "jobHook.tokenEnv");
+  const timeoutMs = obj.timeoutMs === undefined ? 10_000 : obj.timeoutMs;
+  if (
+    typeof timeoutMs !== "number" ||
+    !Number.isInteger(timeoutMs) ||
+    timeoutMs < JOB_HOOK_MIN_TIMEOUT_MS ||
+    timeoutMs > JOB_HOOK_MAX_TIMEOUT_MS
+  ) {
+    fail(`jobHook.timeoutMs must be a whole number between ${JOB_HOOK_MIN_TIMEOUT_MS} and ${JOB_HOOK_MAX_TIMEOUT_MS}`);
+  }
+  return { url, tokenEnv, timeoutMs };
+}
+
 export function normalizeConfig(raw: unknown): Config {
   if (raw === undefined || raw === null) fail("no options given; set repo and rules under the plugin's options");
   const obj = record(raw, "options");
@@ -225,6 +258,7 @@ export function normalizeConfig(raw: unknown): Config {
     stopLabel,
     existing,
     webhook: normalizeWebhook(obj.webhook),
+    jobHook: normalizeJobHook(obj.jobHook),
     tokenEnv,
     apiBase,
   };

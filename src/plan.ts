@@ -53,6 +53,14 @@ export function planPoll(input: PlanInput): Plan {
       continue;
     }
 
+    // A job hook delivery failed retryably. Retry while the rule still matches; the delivery id is
+    // derived from the current head, so a pull request that moved on gets a fresh delivery instead.
+    if (record.status === "retrying") {
+      if (record.sessionID && running.has(record.sessionID)) continue;
+      candidates.push({ key, rule, item, previous: record, order });
+      continue;
+    }
+
     // Pull request moved to a new head commit while the rule still matches. This also wakes a
     // record adopted as "skipped" or whose start failed: new commits are new activity.
     if (item.kind === "pull_request" && sha !== record.sha) {

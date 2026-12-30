@@ -5,6 +5,7 @@ import { Plugin } from "@opencode/plugin";
 import { normalizeConfig } from "./config.ts";
 import { Engine, type LogLevel } from "./engine.ts";
 import { GitHubClient } from "./github.ts";
+import { HttpHookSender, hookSecretFromEnv } from "./hook.ts";
 import { DEFAULT_PROMPT, promptVars, renderPrompt } from "./prompt.ts";
 import type { Config, Item, Rule, StartJob, StartResult, State } from "./types.ts";
 import { closeServer, startWebhookServer } from "./webhook.ts";
@@ -399,6 +400,15 @@ async function setupInstance(ctx: Ctx, canonical: string): Promise<Cleanup | und
     return;
   }
 
+  const hookSecret = config.jobHook ? hookSecretFromEnv(config.jobHook.tokenEnv) : undefined;
+  if (config.jobHook && !hookSecret) {
+    log(
+      "error",
+      `jobHook is configured but ${config.jobHook.tokenEnv} is empty; not starting the engine or webhook listener`,
+    );
+    return;
+  }
+
   const token = await resolveToken(config);
   if (!token) {
     log("error", `no GitHub token found; set ${config.tokenEnv} in the server environment`);
@@ -426,35 +436,37 @@ async function setupInstance(ctx: Ctx, canonical: string): Promise<Cleanup | und
     waitForOld.push(previous.cleanup({ full: true }).catch(() => {}));
   }
   const live = inheritedLive ?? new Set<string>();
-  shared.liveExecutions.set(canonical, live);
-
   // The event stream is server-wide. Liveness has to come from it: a session interrupted by a
   // server stop keeps time.busy with no time.idle forever, so session times alone would keep it
-  // "running" after restart.
+  // "running" after restart. Job hook mode never starts or tracks sessions.
   const eventController = new AbortController();
-  try {
-    const stream = ctx.event.subscribe({ types: [...EXECUTION_EVENTS], signal: eventController.signal });
-    void (async () => {
-      try {
-        for await (const event of stream) {
-          if (eventController.signal.aborted) break;
-          applyExecutionEvent(live, event);
-        }
-      } catch (error) {
-        if (!eventController.signal.aborted) log("warn", `event subscription failed: ${message(error)}`);
-      }
-    })();
-  } catch (error) {
-    log("warn", `could not subscribe to session events: ${message(error)}`);
-  }
+  if (!config.jobHook) {
+    shared.liveExecutions.set(canonical, live);
 
-  // Drop inherited entries that ended while no subscription was attached.
-  for (const sessionID of [...live]) {
     try {
-      const session = await ctx.session.get({ sessionID });
-      if (!isSessionRunning(session as { time?: { busy?: unknown; idle?: unknown } })) live.delete(sessionID);
+      const stream = ctx.event.subscribe({ types: [...EXECUTION_EVENTS], signal: eventController.signal });
+      void (async () => {
+        try {
+          for await (const event of stream) {
+            if (eventController.signal.aborted) break;
+            applyExecutionEvent(live, event);
+          }
+        } catch (error) {
+          if (!eventController.signal.aborted) log("warn", `event subscription failed: ${message(error)}`);
+        }
+      })();
     } catch (error) {
-      if (isMissingSessionError(error)) live.delete(sessionID);
+      log("warn", `could not subscribe to session events: ${message(error)}`);
+    }
+
+    // Drop inherited entries that ended while no subscription was attached.
+    for (const sessionID of [...live]) {
+      try {
+        const session = await ctx.session.get({ sessionID });
+        if (!isSessionRunning(session as { time?: { busy?: unknown; idle?: unknown } })) live.delete(sessionID);
+      } catch (error) {
+        if (isMissingSessionError(error)) live.delete(sessionID);
+      }
     }
   }
 
@@ -463,7 +475,8 @@ async function setupInstance(ctx: Ctx, canonical: string): Promise<Cleanup | und
     config,
     github: new GitHubClient(config.repo, token, config.apiBase),
     store: makeStore(ctx, stateKey(projectID, config.repo), waitBeforeLoad),
-    runner: makeRunner(ctx, config, repoDir, projectID, live),
+    runner: config.jobHook ? undefined : makeRunner(ctx, config, repoDir, projectID, live),
+    hook: config.jobHook ? new HttpHookSender(config.jobHook, hookSecret!) : undefined,
     now: () => Date.now(),
     log,
   });
@@ -528,7 +541,7 @@ async function setupInstance(ctx: Ctx, canonical: string): Promise<Cleanup | und
 
   log(
     "info",
-    `watching ${config.repo}: ${config.rules.length} rule(s), poll ${config.pollMs === false ? "off" : `${Math.round(config.pollMs / 1000)}s`}, max ${config.maxConcurrent} concurrent, existing ${config.existing}`,
+    `watching ${config.repo}: ${config.rules.length} rule(s), poll ${config.pollMs === false ? "off" : `${Math.round(config.pollMs / 1000)}s`}, max ${config.maxConcurrent} concurrent, existing ${config.existing}${config.jobHook ? ", job hook mode" : ""}`,
   );
 
   // Never await the first poll here. Prompting a session in the canonical checkout waits for
