@@ -49,6 +49,7 @@ describe("normalizeConfig", () => {
     expect(c.stopLabel).toBe("stop-all");
     expect(c.existing).toBe("ignore");
     expect(c.webhook).toBe(false);
+    expect(c.jobHook).toBe(false);
     expect(c.tokenEnv).toBe("GITHUB_TOKEN");
     expect(c.apiBase).toBe("https://api.github.com");
     expect(c.rules).toEqual([
@@ -208,6 +209,52 @@ describe("normalizeConfig", () => {
     for (const r of c.rules) {
       expect(r.id.length).toBeGreaterThan(0);
       expect(r.id).toMatch(/^[A-Za-z0-9][A-Za-z0-9._-]*$/);
+    }
+  });
+
+  test("normalises the jobHook block and applies defaults", () => {
+    expect(normalizeConfig({ ...base, jobHook: { url: "http://127.0.0.1:4200/jobs" } }).jobHook).toEqual({
+      url: "http://127.0.0.1:4200/jobs",
+      tokenEnv: "FACTORY_HOOK_TOKEN",
+      timeoutMs: 10_000,
+    });
+    expect(
+      normalizeConfig({
+        ...base,
+        jobHook: {
+          url: "https://factory.example/hook",
+          tokenEnv: "MY_HOOK_TOKEN",
+          timeoutMs: 120_000,
+        },
+      }).jobHook,
+    ).toEqual({
+      url: "https://factory.example/hook",
+      tokenEnv: "MY_HOOK_TOKEN",
+      timeoutMs: 120_000,
+    });
+    expect(normalizeConfig({ ...base, jobHook: { url: "http://localhost/hook", timeoutMs: 100 } }).jobHook).toMatchObject({
+      timeoutMs: 100,
+    });
+    expect(normalizeConfig({ ...base, jobHook: false }).jobHook).toBe(false);
+  });
+
+  test("rejects bad jobHook input with a specific message", () => {
+    const cases: Array<[unknown, RegExp]> = [
+      [{ url: "" }, /jobHook\.url must be a non-empty string/],
+      [{ url: "not a url" }, /jobHook\.url must be an absolute http\(s\) URL/],
+      [{ url: "ftp://example.com/hook" }, /jobHook\.url must be an absolute http\(s\) URL/],
+      [{ url: "http://example.com/hook", nope: true }, /unknown option "nope"/],
+      [{ url: "http://example.com/hook", tokenEnv: "" }, /jobHook\.tokenEnv must be a non-empty string/],
+      [{ url: "http://example.com/hook", timeoutMs: 99 }, /jobHook\.timeoutMs must be a whole number between 100 and 120000/],
+      [{ url: "http://example.com/hook", timeoutMs: 120_001 }, /jobHook\.timeoutMs must be a whole number between 100 and 120000/],
+      [{ url: "http://example.com/hook", timeoutMs: 100.5 }, /jobHook\.timeoutMs must be a whole number between 100 and 120000/],
+      [{ url: "http://example.com/hook", timeoutMs: "1000" }, /jobHook\.timeoutMs must be a whole number between 100 and 120000/],
+      ["http://example.com/hook", /jobHook must be an object/],
+      [null, /jobHook must be an object/],
+    ];
+    for (const [jobHook, pattern] of cases) {
+      expect(() => normalizeConfig({ ...base, jobHook })).toThrow(ConfigError);
+      expect(() => normalizeConfig({ ...base, jobHook })).toThrow(pattern);
     }
   });
 

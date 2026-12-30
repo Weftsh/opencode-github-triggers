@@ -142,6 +142,35 @@ describe("planPoll: re-arming", () => {
     expect(plan({ items: [item], state: s }).starts).toEqual([]);
     expect(plan({ items: [issue(7, ["other"])], state: s }).deletes).toEqual(["issue-building-builder/issue/7"]);
   });
+
+  test("retrying hook records are candidates while matched and follow head re-arms", () => {
+    const shaA = "a".repeat(40);
+    const shaB = "b".repeat(40);
+    const a = pr(5, ["needs-qa"], { sha: shaA });
+    const retrying: RunRecord = {
+      rule: qa.id,
+      kind: "pull_request",
+      number: 5,
+      agent: "qa",
+      sha: shaA,
+      status: "retrying",
+      deliveryId: "delivery-a",
+      hookStatus: 500,
+      hookError: "hook returned HTTP 500",
+      at: T,
+    };
+    const s = state({ [qa.id + "/pull_request/5"]: retrying });
+    const sameHead = plan({ items: [a], rules: [qa], state: s });
+    expect(sameHead.starts).toHaveLength(1);
+    expect(sameHead.starts[0]!.previous?.deliveryId).toBe("delivery-a");
+
+    const moved = plan({ items: [pr(5, ["needs-qa"], { sha: shaB })], rules: [qa], state: s, maxConcurrent: 2 });
+    expect(moved.starts).toHaveLength(1);
+    expect(moved.starts[0]!.item.sha).toBe(shaB);
+
+    // Removing the label clears the retrying record so a later match starts fresh.
+    expect(plan({ items: [pr(5, ["bug"])], rules: [qa], state: s }).deletes).toEqual([qa.id + "/pull_request/5"]);
+  });
 });
 
 describe("planPoll: pull request head commits", () => {

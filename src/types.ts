@@ -38,6 +38,12 @@ export interface WebhookConfig {
   secretEnv: string;
 }
 
+export interface JobHookConfig {
+  url: string;
+  tokenEnv: string;
+  timeoutMs: number;
+}
+
 export interface Config {
   repo: string;
   rules: Rule[];
@@ -47,6 +53,7 @@ export interface Config {
   stopLabel: string | false;
   existing: "ignore" | "trigger";
   webhook: WebhookConfig | false;
+  jobHook: JobHookConfig | false;
   tokenEnv: string;
   apiBase: string;
 }
@@ -58,9 +65,15 @@ export interface RunRecord {
   agent: string;
   /** Head commit for pull requests, empty string for issues. */
   sha: string;
-  status: "started" | "skipped" | "failed";
+  status: "started" | "skipped" | "failed" | "queued" | "retrying";
   sessionID?: string;
   directory?: string;
+  /** Job hook mode: deterministic idempotency key of the last delivery attempt. */
+  deliveryId?: string;
+  /** Job hook mode: HTTP status of the last delivery attempt, absent for network/timeout failures. */
+  hookStatus?: number;
+  /** Job hook mode: short failure reason of the last delivery attempt. */
+  hookError?: string;
   at: number;
 }
 

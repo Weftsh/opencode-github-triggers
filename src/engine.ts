@@ -1,5 +1,6 @@
+import { hookPayload, type HookResult, type HookSender } from "./hook.ts";
 import { planPoll } from "./plan.ts";
-import type { Config, Item, Rule, RunRecord, StartJob, StartResult, State } from "./types.ts";
+import type { Config, Item, RunRecord, StartJob, StartResult, State } from "./types.ts";
 import { emptyState } from "./types.ts";
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
@@ -26,17 +27,20 @@ export interface EngineDeps {
   config: Config;
   github: { listOpenItems(): Promise<Item[]> };
   store: { load(): Promise<State | undefined>; save(state: State): Promise<void> };
-  runner: {
+  /** Session mode runner. Required when jobHook is not configured. */
+  runner?: {
     isRunning(sessionID: string): Promise<boolean>;
     start(job: StartJob): Promise<StartResult>;
   };
+  /** Job hook sender. Required when jobHook is configured. */
+  hook?: HookSender;
   now(): number;
   log(level: LogLevel, message: string): void;
   /** Replaced in tests so timer behaviour is deterministic. */
   timers?: Timers;
 }
 
-const STATUSES = new Set(["started", "skipped", "failed"]);
+const STATUSES = new Set(["started", "skipped", "failed", "queued", "retrying"]);
 
 function validRecord(value: unknown): value is RunRecord {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -52,7 +56,10 @@ function validRecord(value: unknown): value is RunRecord {
     STATUSES.has(r.status) &&
     typeof r.at === "number" &&
     (r.sessionID === undefined || typeof r.sessionID === "string") &&
-    (r.directory === undefined || typeof r.directory === "string")
+    (r.directory === undefined || typeof r.directory === "string") &&
+    (r.deliveryId === undefined || typeof r.deliveryId === "string") &&
+    (r.hookStatus === undefined || typeof r.hookStatus === "number") &&
+    (r.hookError === undefined || typeof r.hookError === "string")
   );
 }
 
@@ -81,6 +88,8 @@ export class Engine {
 
   constructor(private readonly deps: EngineDeps) {
     this.timers = deps.timers ?? realTimers;
+    if (deps.config.jobHook && !deps.hook) throw new Error("job hook mode requires a hook sender");
+    if (!deps.config.jobHook && !deps.runner) throw new Error("session mode requires a runner");
   }
 
   getState(): State {
@@ -231,30 +240,32 @@ export class Engine {
     }
     this.deps.log("debug", `poll (${reason}): ${items.length} open item(s)`);
 
-    // Sessions from current records plus sessions whose record was deleted while they kept running.
-    const candidates = new Set<string>();
-    for (const record of Object.values(this.state.runs)) {
-      if (record.status === "started" && record.sessionID) candidates.add(record.sessionID);
-    }
-    for (const id of this.state.orphans ?? []) candidates.add(id);
-
-    const running = new Set<string>();
-    const idleOrphans: string[] = [];
-    for (const sessionID of candidates) {
-      let busy = false;
-      try {
-        busy = await this.deps.runner.isRunning(sessionID);
-      } catch (error) {
-        this.deps.log("warn", `could not read session ${sessionID}: ${message(error)}`);
-      }
-      if (busy) running.add(sessionID);
-      else if (this.state.orphans?.includes(sessionID)) idleOrphans.push(sessionID);
-    }
     let orphansChanged = false;
-    if (idleOrphans.length > 0 && this.state.orphans) {
-      this.state.orphans = this.state.orphans.filter((id) => !idleOrphans.includes(id));
-      if (this.state.orphans.length === 0) delete this.state.orphans;
-      orphansChanged = true;
+    const running = new Set<string>();
+    if (!this.deps.config.jobHook) {
+      // Sessions from current records plus sessions whose record was deleted while they kept running.
+      const candidates = new Set<string>();
+      for (const record of Object.values(this.state.runs)) {
+        if (record.status === "started" && record.sessionID) candidates.add(record.sessionID);
+      }
+      for (const id of this.state.orphans ?? []) candidates.add(id);
+
+      const idleOrphans: string[] = [];
+      for (const sessionID of candidates) {
+        let busy = false;
+        try {
+          busy = await this.deps.runner!.isRunning(sessionID);
+        } catch (error) {
+          this.deps.log("warn", `could not read session ${sessionID}: ${message(error)}`);
+        }
+        if (busy) running.add(sessionID);
+        else if (this.state.orphans?.includes(sessionID)) idleOrphans.push(sessionID);
+      }
+      if (idleOrphans.length > 0 && this.state.orphans) {
+        this.state.orphans = this.state.orphans.filter((id) => !idleOrphans.includes(id));
+        if (this.state.orphans.length === 0) delete this.state.orphans;
+        orphansChanged = true;
+      }
     }
 
     const plan = planPoll({
@@ -307,6 +318,11 @@ export class Engine {
   }
 
   private async startJob(job: StartJob): Promise<boolean> {
+    if (this.deps.config.jobHook) return this.deliverHookJob(job);
+    return this.startSessionJob(job);
+  }
+
+  private async startSessionJob(job: StartJob): Promise<boolean> {
     const { rule, item, key } = job;
     const sha = item.kind === "pull_request" ? (item.sha ?? "") : "";
     const base = {
@@ -319,7 +335,7 @@ export class Engine {
     };
     let result: StartResult;
     try {
-      result = await this.deps.runner.start(job);
+      result = await this.deps.runner!.start(job);
     } catch (error) {
       // Record the failure so a missing agent or bad worktree does not retry every poll.
       this.state.runs[key] = { ...base, status: "failed" };
@@ -333,6 +349,57 @@ export class Engine {
     const head = item.kind === "pull_request" && sha ? `@${sha.slice(0, 7)}` : "";
     this.deps.log("info", `started ${rule.agent} for ${item.kind} #${item.number}${head} as ${result.sessionID} in ${result.directory}`);
     return true;
+  }
+
+  private async deliverHookJob(job: StartJob): Promise<boolean> {
+    const { rule, item, key } = job;
+    const payload = hookPayload({ repo: this.deps.config.repo, rule, item });
+    const head = item.kind === "pull_request" && payload.head_sha ? `@${payload.head_sha.slice(0, 7)}` : "";
+    let result: HookResult;
+    try {
+      result = await this.deps.hook!.send(payload);
+    } catch (error) {
+      result = { outcome: "retry", detail: message(error) };
+    }
+    const base = {
+      rule: rule.id,
+      kind: item.kind,
+      number: item.number,
+      agent: rule.agent,
+      sha: payload.head_sha,
+      deliveryId: payload.delivery_id,
+      at: this.deps.now(),
+    };
+    const meta = {
+      ...(result.status !== undefined ? { hookStatus: result.status } : {}),
+      ...(result.detail ? { hookError: result.detail } : {}),
+    };
+    if (result.outcome === "accepted") {
+      this.state.runs[key] = { ...base, status: "queued", ...meta };
+      await this.save();
+      const status = result.status !== undefined ? `, HTTP ${result.status}` : "";
+      this.deps.log(
+        "info",
+        `queued ${rule.agent} for ${item.kind} #${item.number}${head} via job hook (delivery ${payload.delivery_id}${status})`,
+      );
+      return true;
+    }
+    if (result.outcome === "retry") {
+      this.state.runs[key] = { ...base, status: "retrying", ...meta };
+      await this.save();
+      this.deps.log(
+        "warn",
+        `job hook delivery for ${rule.agent} on ${item.kind} #${item.number}${head} will be retried: ${result.detail ?? "unknown error"}`,
+      );
+      return false;
+    }
+    this.state.runs[key] = { ...base, status: "failed", ...meta };
+    await this.save();
+    this.deps.log(
+      "error",
+      `job hook rejected ${rule.agent} for ${item.kind} #${item.number}${head}; not retrying until the label changes: ${result.detail ?? "unknown error"}`,
+    );
+    return false;
   }
 
   private async save(): Promise<void> {
