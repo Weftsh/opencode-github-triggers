@@ -583,6 +583,51 @@ describe("Engine stop", () => {
     expect(calls).toBe(1);
   });
 
+  test("stop('full') waits for an in-flight poll without using the bounded timer", async () => {
+    const timers = fakeTimers();
+    let enter!: () => void;
+    const entered = new Promise<void>((resolve) => (enter = resolve));
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const engine = new Engine({
+      config: config({ poll: false, existing: "trigger" }),
+      github: {
+        async listOpenItems() {
+          enter();
+          await gate;
+          return [];
+        },
+      },
+      store: new MemoryStore(undefined),
+      runner: {
+        async isRunning() {
+          return false;
+        },
+        async start() {
+          return { sessionID: "s", directory: "/repo" };
+        },
+      },
+      now: () => 1,
+      log: () => {},
+      timers,
+    });
+    void engine.start();
+    await entered;
+    let stopped = false;
+    const stopping = engine.stop("full").then(() => {
+      stopped = true;
+    });
+    await flush();
+    expect(stopped).toBe(false);
+    // Advancing the fake timers does not release a full wait; only the poll finishing does.
+    timers.advance(10_000);
+    await flush();
+    expect(stopped).toBe(false);
+    release();
+    await stopping;
+    expect(stopped).toBe(true);
+  });
+
   test("stop gives up waiting after its bound when a poll is stuck", async () => {
     const timers = fakeTimers();
     let enter!: () => void;

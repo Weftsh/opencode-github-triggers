@@ -6,7 +6,6 @@ export const MAX_BODY_BYTES = 5 * 1024 * 1024;
 /** Beyond this many bytes the connection is cut instead of drained. */
 const HARD_LIMIT_BYTES = 4 * MAX_BODY_BYTES;
 const SIGNATURE_SHAPE = /^sha256=([0-9a-f]{64})$/i;
-const MAX_SEEN_DELIVERIES = 512;
 
 function header(req: IncomingMessage, name: string): string | undefined {
   const value = req.headers[name];
@@ -105,9 +104,6 @@ export function payloadRepo(payload: unknown): string | undefined {
  */
 export function webhookHandler(options: WebhookHandlerOptions): (req: IncomingMessage, res: ServerResponse) => void {
   const repo = options.repo.toLowerCase();
-  // Bounded FIFO of recently seen X-GitHub-Delivery ids, so a replayed delivery cannot wake the
-  // poller again. Level-triggered polling means ignoring a duplicate never loses work.
-  const seenDeliveries = new Set<string>();
 
   return (req, res) => {
     void (async () => {
@@ -163,18 +159,9 @@ export function webhookHandler(options: WebhookHandlerOptions): (req: IncomingMe
           reply(res, 202, { ok: true, ignored: true });
           return;
         }
-        const delivery = header(req, "x-github-delivery");
-        if (delivery) {
-          if (seenDeliveries.has(delivery)) {
-            reply(res, 202, { ok: true, duplicate: true });
-            return;
-          }
-          seenDeliveries.add(delivery);
-          if (seenDeliveries.size > MAX_SEEN_DELIVERIES) {
-            const oldest = seenDeliveries.values().next().value;
-            if (oldest !== undefined) seenDeliveries.delete(oldest);
-          }
-        }
+        // Every matching delivery wakes the poller. Wakes that arrive while a poll is running
+        // collapse into one queued poll, and re-deliveries are welcome: after a failed poll a
+        // GitHub "Redeliver" must be able to retry.
         reply(res, 202, { ok: true });
         try {
           options.onWake(`webhook ${event}`);

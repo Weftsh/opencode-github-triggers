@@ -13,8 +13,14 @@ type Ctx = Plugin.Context;
 
 const PREFIX = "[github-triggers]";
 
+export type Cleanup = (options?: { full?: boolean }) => Promise<void>;
+
 /** Cleanup functions of the instances active in this process, keyed by real directory. */
-const active = new Map<string, () => Promise<void>>();
+const active = new Map<string, Cleanup>();
+/** Setup chains per real directory, so overlapping setups run one after the other. */
+const setupChains = new Map<string, Promise<void>>();
+
+const LEGACY_STATE_KEY = "state";
 
 function log(level: LogLevel, message: string): void {
   if (level === "debug" && !process.env.GITHUB_TRIGGERS_DEBUG) return;
@@ -53,6 +59,43 @@ export function stateKey(projectID: string, repo: string): string {
 
 export function worktreeKey(projectID: string, repo: string): string {
   return `worktrees:${projectID}:${repo.toLowerCase()}`;
+}
+
+export interface StoreIo {
+  get(key: string): Promise<unknown>;
+  set(key: string, value: unknown): Promise<void>;
+  remove(key: string): Promise<void>;
+}
+
+/**
+ * State store for one project and repository. Earlier versions wrote a single "state" key for the
+ * whole server; when the scoped key is empty, that document is claimed, copied to the scoped key
+ * and removed from the legacy key.
+ */
+export function createStore(
+  storage: StoreIo,
+  key: string,
+  legacyKey: string,
+  log: (level: LogLevel, message: string) => void = () => {},
+) {
+  return {
+    async load(): Promise<State | undefined> {
+      const current = await storage.get(key);
+      if (current !== undefined) return current as State | undefined;
+      const legacy = await storage.get(legacyKey);
+      if (legacy === undefined) return undefined;
+      await storage.set(key, legacy);
+      try {
+        await storage.remove(legacyKey);
+      } catch (error) {
+        log("warn", `could not remove legacy state key "${legacyKey}": ${message(error)}`);
+      }
+      return legacy as State | undefined;
+    },
+    async save(state: State): Promise<void> {
+      await storage.set(key, state as unknown as Parameters<StoreIo["set"]>[1]);
+    },
+  };
 }
 
 export function resolveToken(config: Config): Promise<string | undefined> {
@@ -261,15 +304,82 @@ function makeRunner(ctx: Ctx, config: Config, repoDir: string, projectID: string
 }
 
 function makeStore(ctx: Ctx, key: string) {
-  return {
-    async load(): Promise<State | undefined> {
-      const raw = await ctx.storage.get(key);
-      return raw as unknown as State | undefined;
-    },
-    async save(state: State): Promise<void> {
-      await ctx.storage.set(key, state as unknown as Parameters<Ctx["storage"]["set"]>[1]);
-    },
+  return createStore(ctx.storage as unknown as StoreIo, key, LEGACY_STATE_KEY, log);
+}
+
+async function setupInstance(ctx: Ctx, canonical: string): Promise<Cleanup | undefined> {
+  const previous = active.get(canonical);
+  if (previous) {
+    log("info", `replacing the previous plugin instance for ${canonical}`);
+    // Wait for the old instance's in-flight poll to finish so it cannot start a duplicate
+    // session or save stale state after the new instance has loaded.
+    await previous({ full: true });
+  }
+
+  let config: Config;
+  try {
+    config = normalizeConfig(ctx.options);
+  } catch (error) {
+    log("error", `invalid configuration: ${message(error)}`);
+    return;
+  }
+
+  const token = await resolveToken(config);
+  if (!token) {
+    log("error", `no GitHub token found; set ${config.tokenEnv} in the server environment`);
+    return;
+  }
+
+  const projectID = ctx.location.project.id;
+  const repoDir = ctx.location.directory;
+  const engine = new Engine({
+    config,
+    github: new GitHubClient(config.repo, token, config.apiBase),
+    store: makeStore(ctx, stateKey(projectID, config.repo)),
+    runner: makeRunner(ctx, config, repoDir, projectID),
+    now: () => Date.now(),
+    log,
+  });
+
+  let server: Awaited<ReturnType<typeof startWebhookServer>> | undefined;
+  if (config.webhook) {
+    const secret = process.env[config.webhook.secretEnv];
+    if (!secret) {
+      log("error", `webhook is configured but ${config.webhook.secretEnv} is empty; webhook disabled, polling still works`);
+    } else {
+      try {
+        server = await startWebhookServer(
+          config.webhook,
+          secret,
+          config.repo,
+          (reason) => engine.wake(reason),
+          (m) => log("warn", m),
+        );
+        log("info", `webhook listening on http://${config.webhook.host}:${config.webhook.port}${config.webhook.path}`);
+      } catch (error) {
+        log("error", `could not listen for webhooks on ${config.webhook.host}:${config.webhook.port}: ${message(error)}`);
+      }
+    }
+  }
+
+  const cleanup: Cleanup = async (options) => {
+    await engine.stop(options?.full ? "full" : "bounded");
+    if (server) await closeServer(server);
+    if (active.get(canonical) === cleanup) active.delete(canonical);
   };
+  active.set(canonical, cleanup);
+
+  log(
+    "info",
+    `watching ${config.repo}: ${config.rules.length} rule(s), poll ${config.pollMs === false ? "off" : `${Math.round(config.pollMs / 1000)}s`}, max ${config.maxConcurrent} concurrent, existing ${config.existing}`,
+  );
+
+  // Never await the first poll here. Prompting a session in the canonical checkout waits for
+  // this plugin's setup to resolve, so awaiting a poll that starts such a session would
+  // deadlock the server. Poll in the background; setup returns its cleanup straight away.
+  void engine.start().catch((error) => log("error", `engine stopped unexpectedly: ${message(error)}`));
+
+  return cleanup;
 }
 
 export default Plugin.define({
@@ -279,74 +389,22 @@ export default Plugin.define({
     if (!isCanonicalLocation(ctx)) return;
     const canonical = real(ctx.location.directory);
 
-    const previous = active.get(canonical);
-    if (previous) {
-      log("info", `replacing the previous plugin instance for ${canonical}`);
-      await previous();
-    }
-
-    let config: Config;
-    try {
-      config = normalizeConfig(ctx.options);
-    } catch (error) {
-      log("error", `invalid configuration: ${message(error)}`);
-      return;
-    }
-
-    const token = await resolveToken(config);
-    if (!token) {
-      log("error", `no GitHub token found; set ${config.tokenEnv} in the server environment`);
-      return;
-    }
-
-    const projectID = ctx.location.project.id;
-    const repoDir = ctx.location.directory;
-    const engine = new Engine({
-      config,
-      github: new GitHubClient(config.repo, token, config.apiBase),
-      store: makeStore(ctx, stateKey(projectID, config.repo)),
-      runner: makeRunner(ctx, config, repoDir, projectID),
-      now: () => Date.now(),
-      log,
+    // Overlapping setups for the same directory run strictly one after the other. The chain is
+    // registered before the first await so a second setup waits for this one to register or fail.
+    const previousSetup = setupChains.get(canonical) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
     });
+    const chain = previousSetup.then(() => gate);
+    setupChains.set(canonical, chain);
+    await previousSetup;
 
-    let server: Awaited<ReturnType<typeof startWebhookServer>> | undefined;
-    if (config.webhook) {
-      const secret = process.env[config.webhook.secretEnv];
-      if (!secret) {
-        log("error", `webhook is configured but ${config.webhook.secretEnv} is empty; webhook disabled, polling still works`);
-      } else {
-        try {
-          server = await startWebhookServer(
-            config.webhook,
-            secret,
-            config.repo,
-            (reason) => engine.wake(reason),
-            (m) => log("warn", m),
-          );
-          log("info", `webhook listening on http://${config.webhook.host}:${config.webhook.port}${config.webhook.path}`);
-        } catch (error) {
-          log("error", `could not listen for webhooks on ${config.webhook.host}:${config.webhook.port}: ${message(error)}`);
-        }
-      }
+    try {
+      return await setupInstance(ctx, canonical);
+    } finally {
+      release();
+      if (setupChains.get(canonical) === chain) setupChains.delete(canonical);
     }
-
-    log(
-      "info",
-      `watching ${config.repo}: ${config.rules.length} rule(s), poll ${config.pollMs === false ? "off" : `${Math.round(config.pollMs / 1000)}s`}, max ${config.maxConcurrent} concurrent, existing ${config.existing}`,
-    );
-
-    // Never await the first poll here. Prompting a session in the canonical checkout waits for
-    // this plugin's setup to resolve, so awaiting a poll that starts such a session would
-    // deadlock the server. Poll in the background; setup returns its cleanup straight away.
-    void engine.start().catch((error) => log("error", `engine stopped unexpectedly: ${message(error)}`));
-
-    const cleanup: () => Promise<void> = async () => {
-      await engine.stop();
-      if (server) await closeServer(server);
-      if (active.get(canonical) === cleanup) active.delete(canonical);
-    };
-    active.set(canonical, cleanup);
-    return cleanup;
   },
 });

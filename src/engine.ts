@@ -88,29 +88,39 @@ export class Engine {
   }
 
   async start(): Promise<void> {
+    if (this.stopped) return;
     const loaded = await this.ensureLoaded();
+    if (this.stopped) return;
     this.schedule();
     if (loaded) await this.poll("startup");
   }
 
-  async stop(): Promise<void> {
+  /**
+   * Stop polling and wait for an in-flight poll to settle. "bounded" (used during shutdown) waits
+   * at most 2 seconds so cleanup can never hang; "full" (used when a new instance replaces this
+   * one) waits for the poll to finish, including any session start and its save.
+   */
+  async stop(wait: "bounded" | "full" = "bounded"): Promise<void> {
     this.deps.log("debug", "engine stopping");
     this.stopped = true;
     if (this.timer) this.timers.clear(this.timer);
     this.timer = undefined;
     const active = this.activePoll;
     if (active) {
-      // Let an in-flight poll (and the start it may be awaiting) settle, but never hang cleanup.
-      let resolveBound: (() => void) | undefined;
-      const bound = new Promise<void>((resolve) => {
-        resolveBound = resolve;
-      });
-      const handle = this.timers.set(() => resolveBound?.(), 2000);
-      handle.unref?.();
-      try {
-        await Promise.race([active, bound]);
-      } finally {
-        this.timers.clear(handle);
+      if (wait === "full") {
+        await active;
+      } else {
+        let resolveBound: (() => void) | undefined;
+        const bound = new Promise<void>((resolve) => {
+          resolveBound = resolve;
+        });
+        const handle = this.timers.set(() => resolveBound?.(), 2000);
+        handle.unref?.();
+        try {
+          await Promise.race([active, bound]);
+        } finally {
+          this.timers.clear(handle);
+        }
       }
     }
     if (this.dirty) await this.save();
@@ -273,20 +283,20 @@ export class Engine {
       "debug",
       `poll (${reason}): plan starts=${plan.starts.length} deletes=${plan.deletes.length} skips=${plan.skips.length} blocked=${plan.blocked} running=${plan.running}`,
     );
+    let started = 0;
     for (const job of plan.starts) {
       if (this.stopped) break;
-      await this.startJob(job);
+      if (await this.startJob(job)) started++;
     }
 
-    if (plan.starts.length > 0) {
-      this.deps.log(
-        "info",
-        `poll (${reason}): started ${plan.starts.length} job(s); ${plan.running} running`,
-      );
+    if (started > 0) {
+      this.deps.log("info", `poll (${reason}): started ${started} job(s); ${plan.running} running`);
+    } else if (plan.starts.length > 0 && this.stopped) {
+      this.deps.log("debug", `poll (${reason}): stopped before starting ${plan.starts.length} planned job(s)`);
     }
   }
 
-  private async startJob(job: StartJob): Promise<void> {
+  private async startJob(job: StartJob): Promise<boolean> {
     const { rule, item, key } = job;
     const sha = item.kind === "pull_request" ? (item.sha ?? "") : "";
     const base = {
@@ -305,13 +315,14 @@ export class Engine {
       this.state.runs[key] = { ...base, status: "failed" };
       await this.save();
       this.deps.log("error", `could not start ${rule.agent} for ${item.kind} #${item.number}: ${message(error)}`);
-      return;
+      return false;
     }
     // Only the start itself is in the try above: once a session exists its record must stay "started".
     this.state.runs[key] = { ...base, status: "started", sessionID: result.sessionID, directory: result.directory };
     await this.save();
     const head = item.kind === "pull_request" && sha ? `@${sha.slice(0, 7)}` : "";
     this.deps.log("info", `started ${rule.agent} for ${item.kind} #${item.number}${head} as ${result.sessionID} in ${result.directory}`);
+    return true;
   }
 
   private async save(): Promise<void> {

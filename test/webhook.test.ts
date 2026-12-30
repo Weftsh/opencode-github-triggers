@@ -349,7 +349,7 @@ describe("webhook handler", () => {
     });
   });
 
-  test("duplicate delivery ids are acknowledged without waking again", async () => {
+  test("a repeated delivery id is acknowledged and wakes again", async () => {
     await withServer({}, async ({ base, wakes, waitForWake }) => {
       const issuesBody = JSON.stringify({
         action: "labeled",
@@ -371,14 +371,15 @@ describe("webhook handler", () => {
       expect(first).toEqual({ status: 202, json: { ok: true } });
       await waitForWake(1);
 
-      const duplicate = await post(
+      const repeated = await post(
         base,
         "/github",
         issuesBody,
         signedHeaders(SECRET, "issues", issuesBody, { "x-github-delivery": "delivery-1" }),
       );
-      expect(duplicate).toEqual({ status: 202, json: { ok: true, duplicate: true } });
-      expect(wakes).toEqual(["webhook issues"]);
+      expect(repeated).toEqual({ status: 202, json: { ok: true } });
+      await waitForWake(2);
+      expect(wakes).toEqual(["webhook issues", "webhook issues"]);
 
       const different = await post(
         base,
@@ -387,15 +388,21 @@ describe("webhook handler", () => {
         signedHeaders(SECRET, "pull_request", prBody, { "x-github-delivery": "delivery-2" }),
       );
       expect(different).toEqual({ status: 202, json: { ok: true } });
-      await waitForWake(2);
-      expect(wakes).toEqual(["webhook issues", "webhook pull_request"]);
+      await waitForWake(3);
+      expect(wakes).toEqual(["webhook issues", "webhook issues", "webhook pull_request"]);
 
-      for (const expectedCount of [3, 4]) {
+      for (const expectedCount of [4, 5]) {
         const replay = await post(base, "/github", issuesBody, signedHeaders(SECRET, "issues", issuesBody));
         expect(replay).toEqual({ status: 202, json: { ok: true } });
         await waitForWake(expectedCount);
       }
-      expect(wakes).toEqual(["webhook issues", "webhook pull_request", "webhook issues", "webhook issues"]);
+      expect(wakes).toEqual([
+        "webhook issues",
+        "webhook issues",
+        "webhook pull_request",
+        "webhook issues",
+        "webhook issues",
+      ]);
     });
   });
 
