@@ -126,6 +126,11 @@ export class Engine {
     if (this.dirty) await this.save();
   }
 
+  /** Resolves when no poll is currently running. Does not stop the engine. */
+  whenIdle(): Promise<void> {
+    return this.activePoll ?? Promise.resolve();
+  }
+
   /** Ask for a poll now. Calls made while a poll runs collapse into one more poll after it. */
   wake(reason: string): void {
     if (this.stopped) return;

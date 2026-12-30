@@ -19,8 +19,46 @@ export type Cleanup = (options?: { full?: boolean }) => Promise<void>;
 const active = new Map<string, Cleanup>();
 /** Setup chains per real directory, so overlapping setups run one after the other. */
 const setupChains = new Map<string, Promise<void>>();
+/** Polls of a previous instance that were still running when its cleanup returned. */
+const settling = new Map<string, Promise<void>>();
 
 const LEGACY_STATE_KEY = "state";
+
+/** Sessions whose execution is running in this server process, keyed by canonical directory. */
+const liveExecutions = new Map<string, Set<string>>();
+
+const EXECUTION_EVENTS = [
+  "session.execution.started",
+  "session.execution.succeeded",
+  "session.execution.failed",
+  "session.execution.interrupted",
+] as const;
+
+/** Update a live-execution set from one OpenCode session event. */
+export function applyExecutionEvent(live: Set<string>, event: unknown): void {
+  if (!event || typeof event !== "object") return;
+  const e = event as { type?: unknown; data?: { sessionID?: unknown } | null };
+  const id = e.data?.sessionID;
+  if (typeof id !== "string" || id === "") return;
+  if (e.type === "session.execution.started") live.add(id);
+  else if (
+    e.type === "session.execution.succeeded" ||
+    e.type === "session.execution.failed" ||
+    e.type === "session.execution.interrupted"
+  ) {
+    live.delete(id);
+  }
+}
+
+/** Record an execution event for a canonical directory (used by tests before setup). */
+export function noteExecutionEvent(canonical: string, event: unknown): void {
+  let live = liveExecutions.get(canonical);
+  if (!live) {
+    live = new Set<string>();
+    liveExecutions.set(canonical, live);
+  }
+  applyExecutionEvent(live, event);
+}
 
 function log(level: LogLevel, message: string): void {
   if (level === "debug" && !process.env.GITHUB_TRIGGERS_DEBUG) return;
@@ -250,13 +288,16 @@ async function directoryFor(
   return created.directory;
 }
 
-function makeRunner(ctx: Ctx, config: Config, repoDir: string, projectID: string) {
+function makeRunner(ctx: Ctx, config: Config, repoDir: string, projectID: string, live: Set<string>) {
   const worktrees = worktreeKey(projectID, config.repo);
   return {
     async isRunning(sessionID: string): Promise<boolean> {
+      // Liveness comes from the execution event stream, not session.time: a session killed
+      // mid-execution by a server restart keeps time.busy (and no idle) forever.
+      if (live.has(sessionID)) return true;
       try {
-        const session = await ctx.session.get({ sessionID });
-        return isSessionRunning(session as { time?: { busy?: unknown; idle?: unknown } });
+        await ctx.session.get({ sessionID });
+        return false;
       } catch (error) {
         if (isMissingSessionError(error)) return false;
         // Fail closed: an unreadable session might still be working.
@@ -287,10 +328,14 @@ function makeRunner(ctx: Ctx, config: Config, repoDir: string, projectID: string
           sha: item.sha ?? "",
         },
       });
+      // Count it as running from the moment the prompt is sent; a terminal execution event
+      // (or a prompt failure) clears it again.
+      live.add(session.id);
       try {
         await ctx.session.prompt({ sessionID: session.id, text });
         await waitForExecutionStart(() => ctx.session.get({ sessionID: session.id }));
       } catch (error) {
+        live.delete(session.id);
         try {
           await ctx.session.remove({ sessionID: session.id });
         } catch {
@@ -308,14 +353,6 @@ function makeStore(ctx: Ctx, key: string) {
 }
 
 async function setupInstance(ctx: Ctx, canonical: string): Promise<Cleanup | undefined> {
-  const previous = active.get(canonical);
-  if (previous) {
-    log("info", `replacing the previous plugin instance for ${canonical}`);
-    // Wait for the old instance's in-flight poll to finish so it cannot start a duplicate
-    // session or save stale state after the new instance has loaded.
-    await previous({ full: true });
-  }
-
   let config: Config;
   try {
     config = normalizeConfig(ctx.options);
@@ -332,11 +369,67 @@ async function setupInstance(ctx: Ctx, canonical: string): Promise<Cleanup | und
 
   const projectID = ctx.location.project.id;
   const repoDir = ctx.location.directory;
+
+  // Remember the live set across a replacement; validate before stopping the old instance so a
+  // bad reload leaves the running instance in place.
+  const inheritedLive = liveExecutions.get(canonical);
+  // OpenCode may have called the old instance's cleanup with no arguments (bounded wait) before
+  // calling this setup. Wait for any poll that outlived that cleanup before loading state.
+  const pending = settling.get(canonical);
+  if (pending) {
+    await pending;
+    if (settling.get(canonical) === pending) settling.delete(canonical);
+  }
+  const previous = active.get(canonical);
+  if (previous) {
+    log("info", `replacing the previous plugin instance for ${canonical}`);
+    // Wait for the old instance's in-flight poll to finish so it cannot start a duplicate
+    // session or save stale state after the new instance has loaded.
+    await previous({ full: true });
+    const lingering = settling.get(canonical);
+    if (lingering) {
+      await lingering;
+      if (settling.get(canonical) === lingering) settling.delete(canonical);
+    }
+  }
+  const live = inheritedLive ?? new Set<string>();
+  liveExecutions.set(canonical, live);
+
+  // The event stream is server-wide. Liveness has to come from it: a session interrupted by a
+  // server stop keeps time.busy with no time.idle forever, so session times alone would keep it
+  // "running" after restart.
+  const eventController = new AbortController();
+  try {
+    const stream = ctx.event.subscribe({ types: [...EXECUTION_EVENTS], signal: eventController.signal });
+    void (async () => {
+      try {
+        for await (const event of stream) {
+          if (eventController.signal.aborted) break;
+          applyExecutionEvent(live, event);
+        }
+      } catch (error) {
+        if (!eventController.signal.aborted) log("warn", `event subscription failed: ${message(error)}`);
+      }
+    })();
+  } catch (error) {
+    log("warn", `could not subscribe to session events: ${message(error)}`);
+  }
+
+  // Drop inherited entries that ended while no subscription was attached.
+  for (const sessionID of [...live]) {
+    try {
+      const session = await ctx.session.get({ sessionID });
+      if (!isSessionRunning(session as { time?: { busy?: unknown; idle?: unknown } })) live.delete(sessionID);
+    } catch (error) {
+      if (isMissingSessionError(error)) live.delete(sessionID);
+    }
+  }
+
   const engine = new Engine({
     config,
     github: new GitHubClient(config.repo, token, config.apiBase),
     store: makeStore(ctx, stateKey(projectID, config.repo)),
-    runner: makeRunner(ctx, config, repoDir, projectID),
+    runner: makeRunner(ctx, config, repoDir, projectID, live),
     now: () => Date.now(),
     log,
   });
@@ -363,9 +456,19 @@ async function setupInstance(ctx: Ctx, canonical: string): Promise<Cleanup | und
   }
 
   const cleanup: Cleanup = async (options) => {
-    await engine.stop(options?.full ? "full" : "bounded");
+    const wait = options?.full ? "full" : "bounded";
+    await engine.stop(wait);
+    // Keep the completion of any still-running poll visible to the next setup; the live set is
+    // kept too (reconciled there) so running sessions survive a reload.
+    const idle = engine.whenIdle();
+    settling.set(canonical, idle);
+    eventController.abort();
     if (server) await closeServer(server);
     if (active.get(canonical) === cleanup) active.delete(canonical);
+    if (wait === "full") {
+      await idle;
+      if (settling.get(canonical) === idle) settling.delete(canonical);
+    }
   };
   active.set(canonical, cleanup);
 

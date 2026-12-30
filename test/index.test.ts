@@ -3,6 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, w
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import plugin, {
+  applyExecutionEvent,
   isCanonicalLocation,
   isMissingSessionError,
   isSessionRunning,
@@ -394,5 +395,29 @@ describe("worktreeName", () => {
     expect(name).toMatch(/^[A-Za-z0-9._-]+$/);
     expect(name).toContain("gh-issue-3-");
     expect(worktreeName(rule({ agent: "a".repeat(200) }), issue(123456, [])).length).toBeLessThanOrEqual(60);
+  });
+});
+
+describe("applyExecutionEvent", () => {
+  test("tracks starts and clears on every terminal event, ignoring malformed events", () => {
+    const live = new Set<string>();
+    applyExecutionEvent(live, { type: "session.execution.started", data: { sessionID: "ses_1" } });
+    expect([...live]).toEqual(["ses_1"]);
+    applyExecutionEvent(live, { type: "session.execution.started", data: { sessionID: "ses_2" } });
+    expect([...live].sort()).toEqual(["ses_1", "ses_2"]);
+    applyExecutionEvent(live, { type: "session.execution.failed", data: { sessionID: "ses_1" } });
+    expect([...live]).toEqual(["ses_2"]);
+    applyExecutionEvent(live, { type: "session.execution.succeeded", data: { sessionID: "ses_2" } });
+    expect([...live]).toEqual([]);
+    live.add("ses_3");
+    applyExecutionEvent(live, { type: "session.execution.interrupted", data: { sessionID: "ses_3" } });
+    expect([...live]).toEqual([]);
+    applyExecutionEvent(live, { type: "session.created", data: { sessionID: "ses_4" } });
+    applyExecutionEvent(live, { type: "session.execution.started", data: {} });
+    applyExecutionEvent(live, { type: "session.execution.started", data: { sessionID: 5 } });
+    applyExecutionEvent(live, { type: "session.execution.started", data: null });
+    applyExecutionEvent(live, null);
+    applyExecutionEvent(live, "nope");
+    expect([...live]).toEqual([]);
   });
 });

@@ -2,7 +2,14 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import plugin, { createStore, stateKey, worktreeKey, type StoreIo } from "../src/index.ts";
+import plugin, {
+  applyExecutionEvent,
+  createStore,
+  noteExecutionEvent,
+  stateKey,
+  worktreeKey,
+  type StoreIo,
+} from "../src/index.ts";
 import type { State } from "../src/types.ts";
 
 const TOKEN_ENV = "GH_TRIGGERS_SETUP_TOKEN";
@@ -186,9 +193,39 @@ function createEnv(over: EnvOptions) {
     return Response.json(items);
   }) as unknown as typeof fetch;
 
+  const eventQueue: unknown[] = [];
+  const eventWaiters = new Set<() => void>();
+  const wakeEvents = () => {
+    for (const wake of [...eventWaiters]) wake();
+    eventWaiters.clear();
+  };
+  function eventStream(signal?: AbortSignal) {
+    const onAbort = () => wakeEvents();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    return {
+      [Symbol.asyncIterator]() {
+        return {
+          async next() {
+            for (;;) {
+              if (signal?.aborted) return { done: true as const, value: undefined };
+              if (eventQueue.length > 0) return { done: false as const, value: eventQueue.shift() };
+              await new Promise<void>((resolve) => eventWaiters.add(resolve));
+            }
+          },
+          async return() {
+            return { done: true as const, value: undefined };
+          },
+        };
+      },
+    };
+  }
+
   const ctx = {
     location: { directory: repoDir, project: { id: projectId, canonical: repoDir } },
     options: over.plugin,
+    event: {
+      subscribe: (subscribeOptions?: { signal?: AbortSignal }) => eventStream(subscribeOptions?.signal),
+    },
     storage,
     agent: {
       list: async () => {
@@ -264,6 +301,10 @@ function createEnv(over: EnvOptions) {
     },
     setSessionRemove(impl: (input: { sessionID: string }) => Promise<void> | void) {
       sessionRemoveImpl = async (input) => impl(input);
+    },
+    emit(event: unknown) {
+      eventQueue.push(event);
+      wakeEvents();
     },
     restore() {
       if (restored) return;
@@ -786,6 +827,7 @@ describe("plugin setup integration", () => {
       },
     };
     env.storageMap.set("state", clone(legacyState));
+    noteExecutionEvent(env.repoDir, { type: "session.execution.started", data: { sessionID: "ses_old" } });
     env.setIssues([rawIssue(1, ["building"]), rawIssue(2, ["building"])]);
     env.setSessionGet(({ sessionID }) => {
       if (sessionID === "ses_old") {
@@ -944,5 +986,205 @@ describe("plugin setup integration", () => {
       await cleanup?.({ full: true });
       env.restore();
     }
+  });
+
+  test("a session left busy by a server restart no longer counts as running", async () => {
+    const env = createEnv({
+      plugin: issueOptions("Weftsh/mill", {
+        rules: [{ on: "issue", label: "building", agent: "builder", worktree: false }],
+      }),
+    });
+    const state: State = {
+      version: 1,
+      initialized: true,
+      runs: {
+        "issue-building-builder/issue/1": {
+          rule: "issue-building-builder",
+          kind: "issue",
+          number: 1,
+          agent: "builder",
+          sha: "",
+          status: "started",
+          sessionID: "ses_stale",
+          directory: env.repoDir,
+          at: 1,
+        },
+      },
+    };
+    env.storageMap.set(env.key, clone(state));
+    env.setIssues([rawIssue(2, ["building"])]);
+    env.setSessionGet(({ sessionID }) => ({
+      id: sessionID,
+      projectID: env.projectId,
+      time: { created: 1, updated: 2, busy: 2 },
+    }));
+    env.sessionIds.push("ses_new");
+    let cleanup: SetupCleanup | undefined;
+    try {
+      cleanup = (await plugin.setup(env.ctx as never)) ?? undefined;
+      expect(cleanup).toBeDefined();
+      await waitFor(() => {
+        const saved = env.storageMap.get(env.key) as State | undefined;
+        return saved?.runs["issue-building-builder/issue/2"]?.status === "started";
+      });
+      await flush();
+      expect(env.calls.sessionCreate).toHaveLength(1);
+      expect(env.calls.sessionCreate[0]!.metadata.number).toBe(2);
+      const saved = env.storageMap.get(env.key) as State;
+      expect(saved.orphans).toBeUndefined();
+    } finally {
+      await cleanup?.({ full: true });
+      env.restore();
+    }
+  });
+
+  test("a terminal execution event clears an inherited live session so the slot frees", async () => {
+    const env = createEnv({
+      plugin: issueOptions("Weftsh/mill", {
+        maxConcurrent: 1,
+        rules: [{ on: "issue", label: "building", agent: "builder", worktree: false }],
+      }),
+    });
+    const state: State = {
+      version: 1,
+      initialized: true,
+      runs: {
+        "issue-building-builder/issue/1": {
+          rule: "issue-building-builder",
+          kind: "issue",
+          number: 1,
+          agent: "builder",
+          sha: "",
+          status: "started",
+          sessionID: "ses_live",
+          directory: env.repoDir,
+          at: 1,
+        },
+      },
+    };
+    env.storageMap.set(env.key, clone(state));
+    noteExecutionEvent(env.repoDir, { type: "session.execution.started", data: { sessionID: "ses_live" } });
+    const gate = deferred<RawItem[]>();
+    let firstIssues = true;
+    env.setIssues(() => {
+      if (firstIssues) {
+        firstIssues = false;
+        return gate.promise;
+      }
+      return [rawIssue(2, ["building"])];
+    });
+    env.setSessionGet(({ sessionID }) => ({
+      id: sessionID,
+      projectID: env.projectId,
+      time: { created: 1, busy: 2, idle: 1 },
+    }));
+    env.sessionIds.push("ses_new");
+    let cleanup: SetupCleanup | undefined;
+    try {
+      cleanup = (await plugin.setup(env.ctx as never)) ?? undefined;
+      expect(cleanup).toBeDefined();
+      await waitFor(() => env.calls.fetchUrls.length >= 1);
+      env.emit({ type: "session.execution.failed", data: { sessionID: "ses_live" } });
+      for (let i = 0; i < 5; i++) await flush();
+      gate.resolve([rawIssue(2, ["building"])]);
+      await waitFor(() => {
+        const saved = env.storageMap.get(env.key) as State | undefined;
+        return saved?.runs["issue-building-builder/issue/2"]?.status === "started";
+      });
+      expect(env.calls.sessionCreate).toHaveLength(1);
+      expect(env.calls.sessionCreate[0]!.metadata.number).toBe(2);
+      const saved = env.storageMap.get(env.key) as State;
+      expect(saved.orphans).toBeUndefined();
+      expect(saved.runs["issue-building-builder/issue/1"]).toBeUndefined();
+    } finally {
+      gate.resolve([]);
+      await cleanup?.({ full: true });
+      env.restore();
+    }
+  });
+
+  test("a new setup waits for a poll that outlived the old instance's no-arg cleanup", async () => {
+    const env = createEnv({
+      plugin: issueOptions("Weftsh/mill", {
+        maxConcurrent: 1,
+        rules: [{ on: "issue", label: "building", agent: "builder", worktree: false }],
+      }),
+    });
+    const gate = deferred<RawItem[]>();
+    let firstIssues = true;
+    env.setIssues(() => {
+      if (firstIssues) {
+        firstIssues = false;
+        return gate.promise;
+      }
+      return [rawIssue(9, ["building"])];
+    });
+    env.setPulls([]);
+    env.sessionIds.push("ses_new");
+    let cleanup1: SetupCleanup | undefined;
+    let cleanup2: SetupCleanup | undefined;
+    let setup2Promise: Promise<SetupCleanup | undefined> | undefined;
+    let setup2Settled = false;
+    try {
+      cleanup1 = (await plugin.setup(env.ctx as never)) ?? undefined;
+      expect(cleanup1).toBeDefined();
+      await waitFor(() => env.calls.fetchUrls.length >= 1);
+
+      // OpenCode calls the old cleanup with no arguments (bounded wait), then setup again.
+      await cleanup1!();
+      expect(env.calls.sessionCreate).toEqual([]);
+
+      setup2Promise = Promise.resolve(plugin.setup(env.ctx as never)).then((cleanup) => {
+        setup2Settled = true;
+        return cleanup ?? undefined;
+      });
+      for (let i = 0; i < 10; i++) await flush();
+      expect(setup2Settled).toBe(false);
+
+      gate.resolve([rawIssue(9, ["building"])]);
+      cleanup2 = await setup2Promise;
+      await waitFor(() => {
+        const saved = env.storageMap.get(env.key) as State | undefined;
+        return saved?.runs["issue-building-builder/issue/9"]?.status === "started";
+      });
+
+      expect(env.calls.sessionCreate).toHaveLength(1);
+      const saved = env.storageMap.get(env.key) as State;
+      expect(saved.runs["issue-building-builder/issue/9"]).toMatchObject({
+        status: "started",
+        sessionID: "ses_new",
+      });
+    } finally {
+      gate.resolve([]);
+      if (setup2Promise) {
+        try {
+          cleanup2 ??= await setup2Promise;
+        } catch {
+          // Preserve the original failure.
+        }
+      }
+      await cleanup2?.({ full: true });
+      await cleanup1?.({ full: true });
+      env.restore();
+    }
+  });
+});
+
+describe("execution liveness tracking", () => {
+  test("applyExecutionEvent tracks started sessions and clears them on every terminal event", () => {
+    const live = new Set<string>();
+    applyExecutionEvent(live, { type: "session.execution.started", data: { sessionID: "ses_1" } });
+    expect([...live]).toEqual(["ses_1"]);
+    applyExecutionEvent(live, { type: "session.execution.started", data: { sessionID: "ses_2" } });
+    applyExecutionEvent(live, { type: "session.execution.failed", data: { sessionID: "ses_1" } });
+    expect([...live]).toEqual(["ses_2"]);
+    applyExecutionEvent(live, { type: "session.execution.succeeded", data: { sessionID: "ses_2" } });
+    expect([...live]).toEqual([]);
+    applyExecutionEvent(live, { type: "session.execution.interrupted", data: { sessionID: "ses_3" } });
+    applyExecutionEvent(live, { type: "session.created", data: { sessionID: "ses_4" } });
+    applyExecutionEvent(live, { type: "session.execution.started", data: {} });
+    applyExecutionEvent(live, { type: "session.execution.started", data: { sessionID: 5 } });
+    applyExecutionEvent(live, null);
+    expect([...live]).toEqual([]);
   });
 });
