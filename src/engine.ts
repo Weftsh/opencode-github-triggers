@@ -95,6 +95,13 @@ export class Engine {
     if (loaded) await this.poll("startup");
   }
 
+  /** Stop accepting new polls and timer fires immediately, without waiting for the active poll. */
+  beginStop(): void {
+    this.stopped = true;
+    if (this.timer) this.timers.clear(this.timer);
+    this.timer = undefined;
+  }
+
   /**
    * Stop polling and wait for an in-flight poll to settle. "bounded" (used during shutdown) waits
    * at most 2 seconds so cleanup can never hang; "full" (used when a new instance replaces this
@@ -102,9 +109,7 @@ export class Engine {
    */
   async stop(wait: "bounded" | "full" = "bounded"): Promise<void> {
     this.deps.log("debug", "engine stopping");
-    this.stopped = true;
-    if (this.timer) this.timers.clear(this.timer);
-    this.timer = undefined;
+    this.beginStop();
     const active = this.activePoll;
     if (active) {
       if (wait === "full") {

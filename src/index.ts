@@ -15,17 +15,48 @@ const PREFIX = "[github-triggers]";
 
 export type Cleanup = (options?: { full?: boolean }) => Promise<void>;
 
-/** Cleanup functions of the instances active in this process, keyed by real directory. */
-const active = new Map<string, Cleanup>();
-/** Setup chains per real directory, so overlapping setups run one after the other. */
-const setupChains = new Map<string, Promise<void>>();
-/** Polls of a previous instance that were still running when its cleanup returned. */
-const settling = new Map<string, Promise<void>>();
+interface Instance {
+  cleanup: Cleanup;
+  /** Stop accepting work and close the listener without waiting for an in-flight poll. */
+  stopAccepting: () => Promise<void>;
+}
+
+interface SharedState {
+  /** Active instances keyed by real directory. */
+  active: Map<string, Instance>;
+  /** Setup chains per real directory, so overlapping setups run one after the other. */
+  setupChains: Map<string, Promise<void>>;
+  /** Polls of a previous instance that were still running when its cleanup returned. */
+  settling: Map<string, Promise<void>>;
+  /** Sessions whose execution is running in this server process, keyed by canonical directory. */
+  liveExecutions: Map<string, Set<string>>;
+}
+
+const SHARED_STATE = Symbol.for("opencode-github-triggers.state");
+
+/**
+ * Process-wide maps live on globalThis: a plugin upgrade or a second copy of the module (a
+ * reload loads fresh module state) must still see the running instances, settling polls and live
+ * sessions of the previous copy, or it would start a second poller and forget running sessions.
+ */
+function sharedState(): SharedState {
+  const g = globalThis as Record<symbol, unknown>;
+  let state = g[SHARED_STATE] as SharedState | undefined;
+  if (!state) {
+    state = {
+      active: new Map(),
+      setupChains: new Map(),
+      settling: new Map(),
+      liveExecutions: new Map(),
+    };
+    g[SHARED_STATE] = state;
+  }
+  return state;
+}
+
+const shared = sharedState();
 
 const LEGACY_STATE_KEY = "state";
-
-/** Sessions whose execution is running in this server process, keyed by canonical directory. */
-const liveExecutions = new Map<string, Set<string>>();
 
 const EXECUTION_EVENTS = [
   "session.execution.started",
@@ -52,10 +83,10 @@ export function applyExecutionEvent(live: Set<string>, event: unknown): void {
 
 /** Record an execution event for a canonical directory (used by tests before setup). */
 export function noteExecutionEvent(canonical: string, event: unknown): void {
-  let live = liveExecutions.get(canonical);
+  let live = shared.liveExecutions.get(canonical);
   if (!live) {
     live = new Set<string>();
-    liveExecutions.set(canonical, live);
+    shared.liveExecutions.set(canonical, live);
   }
   applyExecutionEvent(live, event);
 }
@@ -348,8 +379,15 @@ function makeRunner(ctx: Ctx, config: Config, repoDir: string, projectID: string
   };
 }
 
-function makeStore(ctx: Ctx, key: string) {
-  return createStore(ctx.storage as unknown as StoreIo, key, LEGACY_STATE_KEY, log);
+function makeStore(ctx: Ctx, key: string, waitBeforeLoad?: Promise<unknown>) {
+  const store = createStore(ctx.storage as unknown as StoreIo, key, LEGACY_STATE_KEY, log);
+  return {
+    async load() {
+      if (waitBeforeLoad) await waitBeforeLoad;
+      return store.load();
+    },
+    save: store.save,
+  };
 }
 
 async function setupInstance(ctx: Ctx, canonical: string): Promise<Cleanup | undefined> {
@@ -372,28 +410,23 @@ async function setupInstance(ctx: Ctx, canonical: string): Promise<Cleanup | und
 
   // Remember the live set across a replacement; validate before stopping the old instance so a
   // bad reload leaves the running instance in place.
-  const inheritedLive = liveExecutions.get(canonical);
-  // OpenCode may have called the old instance's cleanup with no arguments (bounded wait) before
-  // calling this setup. Wait for any poll that outlived that cleanup before loading state.
-  const pending = settling.get(canonical);
-  if (pending) {
-    await pending;
-    if (settling.get(canonical) === pending) settling.delete(canonical);
-  }
-  const previous = active.get(canonical);
+  const inheritedLive = shared.liveExecutions.get(canonical);
+
+  // Reload/upgrade coordination. Setup must NOT wait for the old instance's in-flight poll: a
+  // prompt in the canonical checkout waits for the current plugin setup to resolve, so waiting
+  // here would deadlock. Instead stop the old instance accepting work now and hand the promise
+  // of its full cleanup to the new engine's store.load, which runs after setup has resolved.
+  const waitForOld: Promise<unknown>[] = [];
+  const pending = shared.settling.get(canonical);
+  if (pending) waitForOld.push(pending);
+  const previous = shared.active.get(canonical);
   if (previous) {
     log("info", `replacing the previous plugin instance for ${canonical}`);
-    // Wait for the old instance's in-flight poll to finish so it cannot start a duplicate
-    // session or save stale state after the new instance has loaded.
-    await previous({ full: true });
-    const lingering = settling.get(canonical);
-    if (lingering) {
-      await lingering;
-      if (settling.get(canonical) === lingering) settling.delete(canonical);
-    }
+    await previous.stopAccepting();
+    waitForOld.push(previous.cleanup({ full: true }).catch(() => {}));
   }
   const live = inheritedLive ?? new Set<string>();
-  liveExecutions.set(canonical, live);
+  shared.liveExecutions.set(canonical, live);
 
   // The event stream is server-wide. Liveness has to come from it: a session interrupted by a
   // server stop keeps time.busy with no time.idle forever, so session times alone would keep it
@@ -425,10 +458,11 @@ async function setupInstance(ctx: Ctx, canonical: string): Promise<Cleanup | und
     }
   }
 
+  const waitBeforeLoad = waitForOld.length > 0 ? Promise.allSettled(waitForOld).then(() => {}) : undefined;
   const engine = new Engine({
     config,
     github: new GitHubClient(config.repo, token, config.apiBase),
-    store: makeStore(ctx, stateKey(projectID, config.repo)),
+    store: makeStore(ctx, stateKey(projectID, config.repo), waitBeforeLoad),
     runner: makeRunner(ctx, config, repoDir, projectID, live),
     now: () => Date.now(),
     log,
@@ -455,22 +489,38 @@ async function setupInstance(ctx: Ctx, canonical: string): Promise<Cleanup | und
     }
   }
 
+  let stopAcceptingPromise: Promise<void> | undefined;
+  let idlePromise: Promise<void> | undefined;
+  let instance: Instance;
+
   const cleanup: Cleanup = async (options) => {
-    const wait = options?.full ? "full" : "bounded";
-    await engine.stop(wait);
-    // Keep the completion of any still-running poll visible to the next setup; the live set is
-    // kept too (reconciled there) so running sessions survive a reload.
-    const idle = engine.whenIdle();
-    settling.set(canonical, idle);
-    eventController.abort();
-    if (server) await closeServer(server);
-    if (active.get(canonical) === cleanup) active.delete(canonical);
-    if (wait === "full") {
-      await idle;
-      if (settling.get(canonical) === idle) settling.delete(canonical);
+    await stopAccepting();
+    if (options?.full) {
+      await engine.stop("full");
+      if (idlePromise && shared.settling.get(canonical) === idlePromise) shared.settling.delete(canonical);
+    } else {
+      await engine.stop("bounded");
     }
   };
-  active.set(canonical, cleanup);
+
+  const stopAccepting = (): Promise<void> => {
+    if (!stopAcceptingPromise) {
+      // Stop polling and register the active poll's completion before awaiting anything, so a
+      // setup that runs while cleanup is still waiting still sees the old poll.
+      engine.beginStop();
+      idlePromise = engine.whenIdle();
+      shared.settling.set(canonical, idlePromise);
+      eventController.abort();
+      stopAcceptingPromise = (async () => {
+        if (server) await closeServer(server);
+        if (shared.active.get(canonical) === instance) shared.active.delete(canonical);
+      })();
+    }
+    return stopAcceptingPromise;
+  };
+
+  instance = { cleanup, stopAccepting };
+  shared.active.set(canonical, instance);
 
   log(
     "info",
@@ -494,20 +544,20 @@ export default Plugin.define({
 
     // Overlapping setups for the same directory run strictly one after the other. The chain is
     // registered before the first await so a second setup waits for this one to register or fail.
-    const previousSetup = setupChains.get(canonical) ?? Promise.resolve();
+    const previousSetup = shared.setupChains.get(canonical) ?? Promise.resolve();
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
     const chain = previousSetup.then(() => gate);
-    setupChains.set(canonical, chain);
+    shared.setupChains.set(canonical, chain);
     await previousSetup;
 
     try {
       return await setupInstance(ctx, canonical);
     } finally {
       release();
-      if (setupChains.get(canonical) === chain) setupChains.delete(canonical);
+      if (shared.setupChains.get(canonical) === chain) shared.setupChains.delete(canonical);
     }
   },
 });

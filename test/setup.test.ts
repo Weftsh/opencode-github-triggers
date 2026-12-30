@@ -906,7 +906,9 @@ describe("plugin setup integration", () => {
       });
       for (let i = 0; i < 10; i++) await flush();
 
-      expect(setup2Settled).toBe(false);
+      // Setup returns without waiting for the old poll (waiting there could deadlock a prompt);
+      // the new engine's state load waits for it instead, so nothing new has started or fetched.
+      expect(setup2Settled).toBe(true);
       expect(env.calls.sessionCreate).toEqual([]);
       expect(env.calls.fetchUrls).toHaveLength(1);
 
@@ -1138,11 +1140,14 @@ describe("plugin setup integration", () => {
         setup2Settled = true;
         return cleanup ?? undefined;
       });
-      for (let i = 0; i < 10; i++) await flush();
-      expect(setup2Settled).toBe(false);
+      cleanup2 = await setup2Promise;
+      expect(setup2Settled).toBe(true);
+      expect(env.calls.sessionCreate).toEqual([]);
+      for (let i = 0; i < 5; i++) await flush();
+      // The new engine is still waiting for the old poll before reading state, so no new fetch.
+      expect(env.calls.fetchUrls).toHaveLength(1);
 
       gate.resolve([rawIssue(9, ["building"])]);
-      cleanup2 = await setup2Promise;
       await waitFor(() => {
         const saved = env.storageMap.get(env.key) as State | undefined;
         return saved?.runs["issue-building-builder/issue/9"]?.status === "started";
@@ -1168,7 +1173,55 @@ describe("plugin setup integration", () => {
       env.restore();
     }
   });
-});
+
+  test("reload while a prompt waits for the new setup does not deadlock", async () => {
+    const env = createEnv({
+      plugin: issueOptions("Weftsh/mill", {
+        maxConcurrent: 1,
+        rules: [{ on: "issue", label: "building", agent: "builder", worktree: false }],
+      }),
+    });
+    env.setIssues([rawIssue(9, ["building"])]);
+    env.setPulls([]);
+    env.sessionIds.push("ses_one");
+    const setup2Done = deferred<void>();
+    let promptCalls = 0;
+    env.setSessionPrompt(async () => {
+      promptCalls++;
+      if (promptCalls === 1) {
+        // The real server's prompt handler waits for the plugin setup to resolve.
+        await setup2Done.promise;
+      }
+    });
+    let cleanup1: SetupCleanup | undefined;
+    let cleanup2: SetupCleanup | undefined;
+    let oldCleanup: Promise<void> | undefined;
+    try {
+      cleanup1 = (await plugin.setup(env.ctx as never)) ?? undefined;
+      expect(cleanup1).toBeDefined();
+      await waitFor(() => promptCalls === 1);
+
+      oldCleanup = Promise.resolve(cleanup1!());
+      // The new setup must resolve while the old prompt is still blocked on it.
+      cleanup2 = (await plugin.setup(env.ctx as never)) ?? undefined;
+      expect(cleanup2).toBeDefined();
+
+      setup2Done.resolve();
+      await oldCleanup;
+      await waitFor(() => {
+        const saved = env.storageMap.get(env.key) as State | undefined;
+        return saved?.runs["issue-building-builder/issue/9"]?.status === "started";
+      });
+      for (let i = 0; i < 5; i++) await flush();
+      expect(env.calls.sessionCreate).toHaveLength(1);
+    } finally {
+      setup2Done.resolve();
+      await oldCleanup;
+      await cleanup2?.({ full: true });
+      await cleanup1?.({ full: true });
+      env.restore();
+    }
+  });});
 
 describe("execution liveness tracking", () => {
   test("applyExecutionEvent tracks started sessions and clears them on every terminal event", () => {
