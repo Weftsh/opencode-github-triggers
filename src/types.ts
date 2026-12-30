@@ -68,6 +68,11 @@ export interface State {
   version: 1;
   initialized: boolean;
   runs: Record<string, RunRecord>;
+  /**
+   * Session ids that were still executing when their run record was deleted (label removed,
+   * item closed, or rule changed). They keep counting toward maxConcurrent until they finish.
+   */
+  orphans?: string[];
 }
 
 export interface StartJob {
@@ -80,7 +85,6 @@ export interface StartJob {
 export interface StartResult {
   sessionID: string;
   directory: string;
-  promptError?: string;
 }
 
 export interface PlanInput {

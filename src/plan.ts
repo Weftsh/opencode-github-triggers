@@ -54,8 +54,8 @@ export function planPoll(input: PlanInput): Plan {
     }
 
     // Pull request moved to a new head commit while the rule still matches. This also wakes a
-    // record adopted as "skipped": new commits are new activity even if the old head was ignored.
-    if (record.status !== "failed" && item.kind === "pull_request" && sha !== record.sha) {
+    // record adopted as "skipped" or whose start failed: new commits are new activity.
+    if (item.kind === "pull_request" && sha !== record.sha) {
       if (record.sessionID && running.has(record.sessionID)) continue; // let the old run finish first
       candidates.push({ key, rule, item, previous: record, order });
     }

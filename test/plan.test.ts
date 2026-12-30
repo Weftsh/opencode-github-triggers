@@ -188,6 +188,85 @@ describe("planPoll: pull request head commits", () => {
     const p = plan({ items: [a], rules: [qa], state: s, maxConcurrent: 5 });
     expect(p.starts).toEqual([]);
   });
+
+  test("a PR record with status failed is not re-run while its sha is unchanged even with free capacity", () => {
+    const a = pr(10, ["needs-qa"], { sha: shaA });
+    const s = state({
+      [qa.id + "/pull_request/10"]: {
+        rule: qa.id,
+        kind: "pull_request",
+        number: 10,
+        agent: "qa",
+        sha: shaA,
+        status: "failed",
+        at: T,
+      },
+    });
+    const p = plan({ items: [a], rules: [qa], state: s, running: new Set(), maxConcurrent: 5 });
+    expect(p.starts).toEqual([]);
+    expect(p.deletes).toEqual([]);
+  });
+
+  test("a failed PR record is retried when the head commit changes, once capacity is free", () => {
+    const a = pr(11, ["needs-qa"], { sha: shaA });
+    const b = pr(11, ["needs-qa"], { sha: shaB });
+    const s = state({
+      [qa.id + "/pull_request/11"]: {
+        rule: qa.id,
+        kind: "pull_request",
+        number: 11,
+        agent: "qa",
+        sha: shaA,
+        status: "failed",
+        at: T,
+      },
+    });
+
+    const busy = plan({ items: [b], rules: [qa], state: s, running: new Set(["ses_other"]), maxConcurrent: 1 });
+    expect(busy.starts).toEqual([]);
+
+    const p = plan({ items: [b], rules: [qa], state: s, running: new Set(), maxConcurrent: 2 });
+    expect(p.starts).toHaveLength(1);
+    expect(p.starts[0]!.item.sha).toBe(shaB);
+    expect(p.starts[0]!.previous?.status).toBe("failed");
+    expect(p.starts[0]!.previous?.sha).toBe(shaA);
+  });
+
+  test("existing: ignore adoption of a PR skips on the first poll and starts when the head changes later", () => {
+    const first = plan({
+      items: [pr(12, ["needs-qa"], { sha: shaA })],
+      rules: [qa],
+      existing: "ignore",
+      state: emptyState(),
+      maxConcurrent: 2,
+    });
+    expect(first.starts).toEqual([]);
+    expect(first.skips).toHaveLength(1);
+    const record = first.skips[0]!.record;
+    expect(record).toMatchObject({ status: "skipped", kind: "pull_request", number: 12, sha: shaA });
+
+    const adopted = state({ [first.skips[0]!.key]: record }, true);
+    const same = plan({
+      items: [pr(12, ["needs-qa"], { sha: shaA })],
+      rules: [qa],
+      existing: "ignore",
+      state: adopted,
+      maxConcurrent: 2,
+    });
+    expect(same.starts).toEqual([]);
+
+    const moved = plan({
+      items: [pr(12, ["needs-qa"], { sha: shaB })],
+      rules: [qa],
+      existing: "ignore",
+      state: adopted,
+      maxConcurrent: 2,
+    });
+    expect(moved.starts).toHaveLength(1);
+    expect(moved.starts[0]!.item.sha).toBe(shaB);
+    expect(moved.starts[0]!.previous?.status).toBe("skipped");
+    expect(moved.starts[0]!.previous?.sha).toBe(shaA);
+  });
 });
 
 describe("planPoll: concurrency, stop label and ordering", () => {
@@ -207,6 +286,26 @@ describe("planPoll: concurrency, stop label and ordering", () => {
     const p = plan({ items: [issue(1, ["building"]), issue(2, ["building"])], state: s, running: new Set(), maxConcurrent: 2 });
     expect(p.running).toBe(0);
     expect(p.starts.map((j) => j.item.number)).toEqual([1, 2]);
+  });
+
+  test("capacity clamps to zero when running sessions meet or exceed maxConcurrent", () => {
+    const items = [issue(1, ["building"]), issue(2, ["building"])];
+    const atLimit = plan({ items, running: new Set(["ses_a"]), maxConcurrent: 1 });
+    expect(atLimit.running).toBe(1);
+    expect(atLimit.starts).toEqual([]);
+
+    const over = plan({ items, running: new Set(["ses_a", "ses_b", "ses_c"]), maxConcurrent: 2 });
+    expect(over.running).toBe(3);
+    expect(over.starts).toEqual([]);
+  });
+
+  test("negative maxConcurrent never starts jobs", () => {
+    const items = [issue(1, ["building"]), issue(2, ["building"])];
+    for (const maxConcurrent of [0, -1, -5]) {
+      const p = plan({ items, running: new Set(), maxConcurrent });
+      expect(p.starts).toEqual([]);
+      expect(p.running).toBe(0);
+    }
   });
 
   test("stop label blocks new starts but records can still be cleared", () => {

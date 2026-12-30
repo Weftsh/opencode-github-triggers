@@ -70,6 +70,7 @@ export class GitHubClient {
           "x-github-api-version": "2022-11-28",
           "user-agent": "opencode-github-triggers",
         },
+        redirect: "error",
         signal: AbortSignal.timeout(30_000),
       });
     } catch (error) {

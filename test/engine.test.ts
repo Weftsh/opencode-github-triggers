@@ -1,8 +1,31 @@
 import { describe, expect, test } from "bun:test";
-import { Engine, type EngineDeps, type LogLevel } from "../src/engine.ts";
-import type { Config, Item, StartJob, StartResult, State } from "../src/types.ts";
+import { Engine, validState, type EngineDeps, type LogLevel, type Timers } from "../src/engine.ts";
+import type { Item, RunRecord, StartJob, StartResult, State } from "../src/types.ts";
 import { emptyState } from "../src/types.ts";
-import { config, issue, pr } from "./helpers.ts";
+import { config, fakeTimers, flush, issue, pr } from "./helpers.ts";
+
+const T = 1000;
+
+function state(runs: Record<string, RunRecord> = {}, initialized = true, orphans?: string[]): State {
+  return orphans ? { version: 1, initialized, runs, orphans } : { version: 1, initialized, runs };
+}
+
+function started(ruleId: string, item: Item, sha = "", sessionID = "ses_1"): RunRecord {
+  return {
+    rule: ruleId,
+    kind: item.kind,
+    number: item.number,
+    agent: "builder",
+    sha: item.kind === "pull_request" ? (sha || item.sha || "") : "",
+    status: "started",
+    sessionID,
+    directory: "/repo",
+    at: T,
+  };
+}
+
+const building = rule(); // issue/1 building/builder
+const qa = rule({ id: "pr-needs-qa-qa", on: "pull_request", label: "needs-qa", without: ["needs-fix", "hold"], agent: "qa" });
 
 class MemoryStore {
   saved: State[] = [];
@@ -28,7 +51,7 @@ interface Harness {
   logs: Array<{ level: LogLevel; message: string }>;
   started: StartJob[];
   running: Set<string>;
-  github: { items: Item[]; fail?: string };
+  github: { items: Item[]; fail?: string; calls: number };
 }
 
 function harness(over: {
@@ -37,16 +60,22 @@ function harness(over: {
   items?: Item[];
   start?: (job: StartJob) => Promise<StartResult>;
   isRunning?: (sessionID: string) => Promise<boolean>;
+  pollMs?: number | false;
+  timers?: Timers;
+  now?: () => number;
 } = {}): Harness {
   const logs: Harness["logs"] = [];
-  const started: StartJob[] = [];
+  const startedJobs: StartJob[] = [];
   const running = new Set<string>();
-  const github: Harness["github"] = { items: over.items ?? [] };
+  const github: Harness["github"] = { items: over.items ?? [], calls: 0 };
   const store = new MemoryStore(over.state);
+  const baseConfig = config({ poll: false, ...over.config });
+  if (over.pollMs !== undefined) baseConfig.pollMs = over.pollMs;
   const deps: EngineDeps = {
-    config: config({ poll: false, ...over.config }),
+    config: baseConfig,
     github: {
       async listOpenItems() {
+        github.calls++;
         if (github.fail) throw new Error(github.fail);
         return structuredClone(github.items);
       },
@@ -58,16 +87,50 @@ function harness(over: {
         return running.has(sessionID);
       },
       async start(job) {
-        started.push(job);
+        startedJobs.push(job);
         if (over.start) return over.start(job);
         return { sessionID: "ses_new", directory: job.rule.worktree ? "/wt" : "/repo" };
       },
     },
-    now: () => 1234,
+    now: over.now ?? (() => T),
     log: (level, message) => logs.push({ level, message }),
   };
-  return { engine: new Engine(deps), store, logs, started, running, github };
+  if (over.timers) deps.timers = over.timers;
+  return { engine: new Engine(deps), store, logs, started: startedJobs, running, github };
 }
+
+// `rule` is imported from helpers through the line below, kept local for readability above.
+import { rule } from "./helpers.ts";
+
+describe("validState", () => {
+  test("accepts a well-formed document", () => {
+    expect(validState(emptyState())).toBe(true);
+    expect(validState(state({ "issue-building-builder/issue/1": started(building.id, issue(1, ["building"])) }))).toBe(true);
+    expect(validState(state({}, true, ["ses_1"]))).toBe(true);
+  });
+
+  test("rejects bad shapes and entries", () => {
+    const bad: unknown[] = [
+      undefined,
+      null,
+      [],
+      {},
+      { version: 2, initialized: true, runs: {} },
+      { version: 1, initialized: "yes", runs: {} },
+      { version: 1, initialized: true, runs: [] },
+      { version: 1, initialized: true, runs: null },
+      { version: 1, initialized: true, runs: { x: null } },
+      { version: 1, initialized: true, runs: { x: "y" } },
+      { version: 1, initialized: true, runs: { x: { ...started(building.id, issue(1, [])), status: "weird" } } },
+      { version: 1, initialized: true, runs: { x: { ...started(building.id, issue(1, [])), kind: "discussion" } } },
+      { version: 1, initialized: true, runs: { x: { ...started(building.id, issue(1, [])), number: 1.5 } } },
+      { version: 1, initialized: true, runs: { x: { ...started(building.id, issue(1, [])), sessionID: 5 } } },
+      { version: 1, initialized: true, runs: {}, orphans: "ses_1" },
+      { version: 1, initialized: true, runs: {}, orphans: [1] },
+    ];
+    for (const value of bad) expect(validState(value)).toBe(false);
+  });
+});
 
 describe("Engine startup and adoption", () => {
   test("first poll with existing: ignore records matches without starting them and saves", async () => {
@@ -76,7 +139,7 @@ describe("Engine startup and adoption", () => {
     expect(h.started).toEqual([]);
     expect(h.store.saved).toHaveLength(1);
     expect(h.store.state!.initialized).toBe(true);
-    expect(h.store.state!.runs["issue-building-builder/issue/5"]).toMatchObject({ status: "skipped", at: 1234 });
+    expect(h.store.state!.runs["issue-building-builder/issue/5"]).toMatchObject({ status: "skipped", at: T });
     await h.engine.stop();
   });
 
@@ -105,7 +168,6 @@ describe("Engine startup and adoption", () => {
     await first.engine.stop();
     expect(first.store.loads).toBe(1);
 
-    // A fresh engine sees the saved record and does not start the same item twice.
     const second = harness({ items: [issue(5, ["building"])], state: first.store.state });
     await second.engine.start();
     await second.engine.stop();
@@ -113,20 +175,34 @@ describe("Engine startup and adoption", () => {
   });
 
   test("a corrupt saved state is discarded and initialised again", async () => {
-    const h = harness({ items: [issue(1, ["building"])], state: { nope: true } as unknown as State });
-    await h.engine.start();
-    await h.engine.stop();
-    expect(h.logs.some((l) => l.level === "warn" && l.message.includes("starting fresh"))).toBe(true);
-    expect(h.store.state!.version).toBe(1);
-    expect(h.store.state!.initialized).toBe(true);
+    for (const corrupt of [{ nope: true }, { version: 1, initialized: true, runs: { x: null } }]) {
+      const h = harness({ items: [issue(1, ["building"])], state: corrupt as unknown as State });
+      await h.engine.start();
+      await h.engine.stop();
+      expect(h.logs.some((l) => l.level === "warn" && l.message.includes("starting fresh"))).toBe(true);
+      expect(h.store.state!.version).toBe(1);
+      expect(h.store.state!.initialized).toBe(true);
+    }
   });
 
-  test("a storage load failure starts fresh with a warning", async () => {
-    const h = harness({ items: [] });
+  test("a failed state load is retried on the next poll and never overwrites saved history", async () => {
+    const saved = state({ "issue-building-builder/issue/1": started("issue-building-builder", issue(1, ["building"]), "", "ses_existing") });
+    const h = harness({ items: [issue(1, ["building"]), issue(2, ["building"])], state: saved, config: { existing: "trigger" } });
     h.store.failLoad = true;
     await h.engine.start();
+    expect(h.github.calls).toBe(0);
+    expect(h.store.saved).toHaveLength(0);
+    expect(h.logs.some((l) => l.level === "warn" && l.message.includes("will retry"))).toBe(true);
+
+    h.store.failLoad = false;
+    await h.engine.poll("retry");
     await h.engine.stop();
-    expect(h.logs.some((l) => l.level === "warn" && l.message.includes("storage offline"))).toBe(true);
+    expect(h.started.map((j) => j.item.number)).toEqual([2]);
+    expect(h.store.state!.runs["issue-building-builder/issue/1"]).toMatchObject({
+      status: "started",
+      sessionID: "ses_existing",
+    });
+    expect(h.store.state!.runs["issue-building-builder/issue/2"]).toMatchObject({ status: "started" });
   });
 });
 
@@ -138,6 +214,24 @@ describe("Engine polling", () => {
     await h.engine.stop();
     expect(h.logs.some((l) => l.level === "error" && l.message.includes("GitHub API 500"))).toBe(true);
     expect(h.store.state).toBeUndefined();
+  });
+
+  test("an unexpected error inside a poll is caught, logged and does not stop later polls", async () => {
+    let broken = true;
+    const h = harness({
+      items: [issue(5, ["building"])],
+      config: { existing: "trigger" },
+      now: () => {
+        if (broken) throw new Error("clock broke");
+        return T;
+      },
+    });
+    await h.engine.start();
+    expect(h.logs.some((l) => l.level === "error" && l.message.includes("failed unexpectedly: clock broke"))).toBe(true);
+    broken = false;
+    await h.engine.poll("after");
+    await h.engine.stop();
+    expect(h.started).toHaveLength(1);
   });
 
   test("a failed start is recorded, logged and not retried on the next poll", async () => {
@@ -156,29 +250,64 @@ describe("Engine polling", () => {
     expect(h.logs.filter((l) => l.level === "error" && l.message.includes("could not start builder for issue #5"))).toHaveLength(1);
   });
 
-  test("a prompt error still records the started session and warns", async () => {
+  test("a prompt failure surfaces as a failed start", async () => {
     const h = harness({
       items: [issue(5, ["building"])],
       config: { existing: "trigger" },
-      start: async () => ({ sessionID: "ses_9", directory: "/repo", promptError: "model missing" }),
+      start: async () => {
+        throw new Error("sending the prompt failed: model missing");
+      },
     });
     await h.engine.start();
     await h.engine.stop();
-    expect(h.store.state!.runs["issue-building-builder/issue/5"]).toMatchObject({ status: "started", sessionID: "ses_9" });
-    expect(h.logs.some((l) => l.level === "warn" && l.message.includes("model missing"))).toBe(true);
+    expect(h.store.state!.runs["issue-building-builder/issue/5"]).toMatchObject({ status: "failed" });
+    expect(h.store.state!.runs["issue-building-builder/issue/5"]!.sessionID).toBeUndefined();
+    expect(h.logs.some((l) => l.level === "error" && l.message.includes("model missing"))).toBe(true);
   });
 
-  test("a save failure is logged but does not stop the run from starting", async () => {
+  test("a failed save is retried on the next poll and keeps the started record", async () => {
     const h = harness({ items: [issue(5, ["building"])], config: { existing: "trigger" } });
     h.store.failSave = true;
     await h.engine.start();
-    await h.engine.stop();
     expect(h.started).toHaveLength(1);
+    expect(h.store.state).toBeUndefined();
     expect(h.logs.some((l) => l.level === "error" && l.message.includes("could not save state"))).toBe(true);
+
+    h.store.failSave = false;
+    await h.engine.poll("retry save");
+    await h.engine.stop();
+    expect(h.store.state!.runs["issue-building-builder/issue/5"]).toMatchObject({
+      status: "started",
+      sessionID: "ses_new",
+    });
+    expect(h.started).toHaveLength(1);
+  });
+
+  test("a save failure after the session starts never turns the record into failed", async () => {
+    let failAfterStart = false;
+    const h = harness({
+      items: [issue(5, ["building"])],
+      config: { existing: "trigger" },
+      start: async () => {
+        failAfterStart = true;
+        return { sessionID: "ses_9", directory: "/repo" };
+      },
+    });
+    const original = h.store.save.bind(h.store);
+    h.store.save = async (s) => {
+      if (failAfterStart) throw new Error("disk full");
+      await original(s);
+    };
+    await h.engine.start();
+    await h.engine.stop();
+    expect(h.engine.getState().runs["issue-building-builder/issue/5"]).toMatchObject({
+      status: "started",
+      sessionID: "ses_9",
+    });
   });
 
   test("capacity counts only sessions that report busy", async () => {
-    const state: State = {
+    const stateWithOld: State = {
       version: 1,
       initialized: true,
       runs: {
@@ -199,7 +328,7 @@ describe("Engine polling", () => {
     const calls: string[] = [];
     const h = harness({
       items: [issue(1, ["building"]), issue(2, ["building"]), issue(3, ["building"])],
-      state,
+      state: stateWithOld,
       config: { maxConcurrent: 2 },
       isRunning: async (sessionID) => {
         calls.push(sessionID);
@@ -208,15 +337,84 @@ describe("Engine polling", () => {
     });
     await h.engine.start();
     expect(calls).toEqual(["ses_old"]);
-    // One slot was busy, so only one new job starts; item 1 has a record and is not restarted.
     expect(h.started.map((j) => j.item.number)).toEqual([2]);
 
     busy = false;
     await h.engine.poll("after finish");
     await h.engine.stop();
-    // ses_old is idle now, so the next free item starts; items 1 and 2 have records.
     expect(h.started.map((j) => j.item.number)).toEqual([2, 3]);
     expect(calls).toContain("ses_new");
+  });
+
+  test("an isRunning error is logged as a warning and does not count as running", async () => {
+    const stateWithOld = state({
+      "issue-building-builder/issue/1": started("issue-building-builder", issue(1, ["building"]), "", "ses_old"),
+    });
+    const h = harness({
+      items: [issue(2, ["building"])],
+      state: stateWithOld,
+      config: { maxConcurrent: 1 },
+      isRunning: async () => {
+        throw new Error("session lookup exploded");
+      },
+    });
+    await h.engine.start();
+    await h.engine.stop();
+    expect(h.logs.some((l) => l.level === "warn" && l.message.includes("could not read session ses_old"))).toBe(true);
+    expect(h.started.map((j) => j.item.number)).toEqual([2]);
+  });
+
+  test("a shared session id is checked once per poll", async () => {
+    const checks: string[] = [];
+    const runs = {
+      "a/issue/1": { ...started("a", issue(1, ["building"]), "", "ses_same") },
+      "b/issue/1": { ...started("b", issue(1, ["building"]), "", "ses_same") },
+    };
+    const h = harness({
+      items: [],
+      state: state(runs),
+      isRunning: async (id) => {
+        checks.push(id);
+        return true;
+      },
+    });
+    await h.engine.start();
+    await h.engine.stop();
+    expect(checks).toEqual(["ses_same"]);
+  });
+
+  test("a running session whose record was deleted keeps counting toward capacity until idle", async () => {
+    const records = {
+      "issue-building-builder/issue/1": started("issue-building-builder", issue(1, ["building"]), "", "ses_A"),
+    };
+    const h = harness({
+      items: [issue(2, ["building"])], // issue 1 lost its label, issue 2 wants to start
+      state: state(records),
+      config: { maxConcurrent: 1 },
+    });
+    h.running.add("ses_A");
+
+    await h.engine.start();
+    expect(h.started).toEqual([]);
+    expect(h.store.state!.runs).toEqual({});
+    expect(h.store.state!.orphans).toEqual(["ses_A"]);
+
+    // A restart still sees the orphan and keeps blocking.
+    const restarted = harness({
+      items: [issue(2, ["building"])],
+      state: h.store.state,
+      config: { maxConcurrent: 1 },
+    });
+    restarted.running.add("ses_A");
+    await restarted.engine.start();
+    expect(restarted.started).toEqual([]);
+    expect(restarted.store.state!.orphans).toEqual(["ses_A"]);
+
+    restarted.running.delete("ses_A");
+    await restarted.engine.poll("orphan finished");
+    await restarted.engine.stop();
+    expect(restarted.started.map((j) => j.item.number)).toEqual([2]);
+    expect(restarted.store.state!.orphans).toBeUndefined();
   });
 
   test("a GitHub wake during an in-flight poll is folded into one follow-up poll", async () => {
@@ -261,13 +459,33 @@ describe("Engine polling", () => {
     expect(calls).toBe(2);
   });
 
-  test("stop cancels the timer and ignores later wakes", async () => {
-    const h = harness({ items: [issue(5, ["building"])], config: { existing: "trigger" } });
+  test("the timer fires polls and reschedules, and stop cancels it and ignores later wakes", async () => {
+    const timers = fakeTimers();
+    const h = harness({ items: [issue(5, ["building"])], config: { existing: "trigger" }, pollMs: 1000, timers });
     await h.engine.start();
+    expect(h.github.calls).toBe(1);
+    expect(timers.pending()).toBe(1);
+
+    timers.advance(999);
+    await flush();
+    expect(h.github.calls).toBe(1);
+    timers.advance(1);
+    await flush();
+    expect(h.github.calls).toBe(2);
+    expect(timers.pending()).toBe(1);
+
     await h.engine.stop();
+    expect(timers.pending()).toBe(0);
+
+    h.github.items.push(issue(6, ["building"]));
     h.engine.wake("late");
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(h.started).toHaveLength(1);
+    await flush();
+    expect(h.github.calls).toBe(2);
+    expect(h.started.map((j) => j.item.number)).toEqual([5]);
+
+    timers.advance(10_000);
+    await flush();
+    expect(h.github.calls).toBe(2);
   });
 
   test("removing the label clears the record so re-adding it starts again", async () => {
@@ -318,5 +536,138 @@ describe("Engine polling", () => {
     await h.engine.start();
     await h.engine.stop();
     expect(h.store.state).toEqual({ version: 1, initialized: true, runs: {} });
+  });
+});
+
+describe("Engine stop", () => {
+  test("stop waits for an in-flight poll to settle before cleanup returns", async () => {
+    let release!: () => void;
+    let enter!: () => void;
+    const entered = new Promise<void>((resolve) => (enter = resolve));
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let calls = 0;
+    const engine = new Engine({
+      config: config({ poll: false, existing: "trigger" }),
+      github: {
+        async listOpenItems() {
+          calls++;
+          enter();
+          await gate;
+          return [];
+        },
+      },
+      store: new MemoryStore(undefined),
+      runner: {
+        async isRunning() {
+          return false;
+        },
+        async start() {
+          return { sessionID: "s", directory: "/repo" };
+        },
+      },
+      now: () => 1,
+      log: () => {},
+    });
+    const startup = engine.start();
+    await entered;
+    let stopped = false;
+    const stopping = engine.stop().then(() => {
+      stopped = true;
+    });
+    await flush();
+    expect(stopped).toBe(false);
+    release();
+    await startup;
+    await stopping;
+    expect(stopped).toBe(true);
+    expect(calls).toBe(1);
+  });
+
+  test("stop('full') waits for an in-flight poll without using the bounded timer", async () => {
+    const timers = fakeTimers();
+    let enter!: () => void;
+    const entered = new Promise<void>((resolve) => (enter = resolve));
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const engine = new Engine({
+      config: config({ poll: false, existing: "trigger" }),
+      github: {
+        async listOpenItems() {
+          enter();
+          await gate;
+          return [];
+        },
+      },
+      store: new MemoryStore(undefined),
+      runner: {
+        async isRunning() {
+          return false;
+        },
+        async start() {
+          return { sessionID: "s", directory: "/repo" };
+        },
+      },
+      now: () => 1,
+      log: () => {},
+      timers,
+    });
+    void engine.start();
+    await entered;
+    let stopped = false;
+    const stopping = engine.stop("full").then(() => {
+      stopped = true;
+    });
+    await flush();
+    expect(stopped).toBe(false);
+    // Advancing the fake timers does not release a full wait; only the poll finishing does.
+    timers.advance(10_000);
+    await flush();
+    expect(stopped).toBe(false);
+    release();
+    await stopping;
+    expect(stopped).toBe(true);
+  });
+
+  test("stop gives up waiting after its bound when a poll is stuck", async () => {
+    const timers = fakeTimers();
+    let enter!: () => void;
+    const entered = new Promise<void>((resolve) => (enter = resolve));
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const engine = new Engine({
+      config: config({ poll: false, existing: "trigger" }),
+      github: {
+        async listOpenItems() {
+          enter();
+          await gate;
+          return [];
+        },
+      },
+      store: new MemoryStore(undefined),
+      runner: {
+        async isRunning() {
+          return false;
+        },
+        async start() {
+          return { sessionID: "s", directory: "/repo" };
+        },
+      },
+      now: () => 1,
+      log: () => {},
+      timers,
+    });
+    void engine.start();
+    await entered;
+    let stopped = false;
+    const stopping = engine.stop().then(() => {
+      stopped = true;
+    });
+    await flush();
+    expect(stopped).toBe(false);
+    timers.advance(2000);
+    await stopping;
+    expect(stopped).toBe(true);
+    release();
+    await flush();
   });
 });

@@ -2,11 +2,11 @@
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
     {
-      "package": "opencode-github-triggers",
+      "package": "github:Weftsh/opencode-github-triggers#<commit>",
       "options": {
         "repo": "your-org/your-repo",
         "poll": "60s",
-        "maxConcurrent": 1,
+        "maxConcurrent": 2,
         "stopLabel": "stop-all",
         "existing": "trigger",
         "webhook": {
@@ -32,18 +32,25 @@
             "worktree": true
           },
           {
-            "id": "pr-review",
+            "id": "pr-reviewer",
             "on": "pull_request",
             "label": "needs-qa",
-            "without": ["hold", "needs-fix", "needs-human", "review-pass", "qa-pass"],
+            "without": ["hold", "needs-fix", "needs-human"],
             "agent": "reviewer"
           },
           {
             "id": "pr-qa",
             "on": "pull_request",
             "label": "needs-qa",
-            "without": ["hold", "needs-fix", "needs-human", "review-pass", "qa-pass"],
+            "without": ["hold", "needs-fix", "needs-human"],
             "agent": "qa"
+          },
+          {
+            "id": "pr-review-finish",
+            "on": "pull_request",
+            "label": "needs-review",
+            "without": ["hold", "needs-fix", "needs-human"],
+            "agent": "reviewer"
           },
           {
             "id": "pr-fix",
@@ -52,6 +59,13 @@
             "without": ["hold", "needs-human"],
             "agent": "fixer",
             "worktree": true
+          },
+          {
+            "id": "pr-merge",
+            "on": "pull_request",
+            "label": "review-pass",
+            "without": ["hold", "needs-human"],
+            "agent": "merger"
           }
         ]
       }

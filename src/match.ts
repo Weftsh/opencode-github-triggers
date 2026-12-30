@@ -1,12 +1,18 @@
 import type { Item, Rule } from "./types.ts";
 
+/** GitHub label names are case-insensitive. */
+export function hasLabel(labels: string[], wanted: string): boolean {
+  const target = wanted.toLowerCase();
+  return labels.some((label) => label.toLowerCase() === target);
+}
+
 /** Whether an item currently satisfies a rule's label conditions. */
 export function ruleMatches(rule: Rule, item: Item): boolean {
   if (item.state !== "open") return false;
   if (rule.on !== item.kind) return false;
-  if (!item.labels.includes(rule.label)) return false;
+  if (!hasLabel(item.labels, rule.label)) return false;
   for (const label of rule.without) {
-    if (item.labels.includes(label)) return false;
+    if (hasLabel(item.labels, label)) return false;
   }
   if (item.kind === "pull_request") {
     if (item.draft && !rule.includeDrafts) return false;
@@ -22,5 +28,5 @@ export function runKey(ruleId: string, item: Pick<Item, "kind" | "number">): str
 
 export function hasStopLabel(items: Item[], stopLabel: string | false): boolean {
   if (!stopLabel) return false;
-  return items.some((item) => item.state === "open" && item.labels.includes(stopLabel));
+  return items.some((item) => item.state === "open" && hasLabel(item.labels, stopLabel));
 }

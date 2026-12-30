@@ -3,13 +3,20 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { WebhookConfig } from "./types.ts";
 
 export const MAX_BODY_BYTES = 5 * 1024 * 1024;
+/** Beyond this many bytes the connection is cut instead of drained. */
+const HARD_LIMIT_BYTES = 4 * MAX_BODY_BYTES;
+const SIGNATURE_SHAPE = /^sha256=([0-9a-f]{64})$/i;
+
+function header(req: IncomingMessage, name: string): string | undefined {
+  const value = req.headers[name];
+  return Array.isArray(value) ? value[0] : value;
+}
 
 /** GitHub signs the raw request body with HMAC-SHA256 and sends "sha256=<hex>". */
-export function verifySignature(secret: string, body: Buffer, header: string | undefined): boolean {
-  if (!header) return false;
-  const match = /^sha256=([0-9a-f]{64})$/i.exec(header.trim());
+export function verifySignature(secret: string, body: Buffer, signature: string | undefined): boolean {
+  if (!signature || !secret) return false;
+  const match = SIGNATURE_SHAPE.exec(signature.trim());
   if (!match) return false;
-  if (!secret) return false;
   const expected = createHmac("sha256", secret).update(body).digest();
   const given = Buffer.from(match[1]!, "hex");
   return given.length === expected.length && timingSafeEqual(given, expected);
@@ -25,32 +32,57 @@ export interface WebhookHandlerOptions {
   log?: (message: string) => void;
 }
 
-function reply(res: ServerResponse, status: number, body: Record<string, unknown>): void {
+function reply(
+  res: ServerResponse,
+  status: number,
+  body: Record<string, unknown>,
+  headers: Record<string, string> = {},
+): void {
   const text = JSON.stringify(body);
-  res.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(text) });
+  res.writeHead(status, {
+    "content-type": "application/json",
+    "content-length": Buffer.byteLength(text),
+    ...headers,
+  });
   res.end(text);
 }
 
+/**
+ * Buffer a request body up to `limit`. An oversized body is drained without being kept and
+ * reported once the client has finished sending, so the 413 response reaches the client.
+ */
 function readBody(req: IncomingMessage, limit: number): Promise<Buffer | "too_large"> {
   return new Promise((resolve, reject) => {
+    const declared = Number(header(req, "content-length"));
+    let tooLarge = Number.isFinite(declared) && declared > limit;
     const chunks: Buffer[] = [];
     let size = 0;
-    let done = false;
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve(tooLarge ? "too_large" : Buffer.concat(chunks));
+    };
     req.on("data", (chunk: Buffer) => {
-      if (done) return;
+      if (settled) return;
       size += chunk.length;
       if (size > limit) {
-        done = true;
-        resolve("too_large");
-        return;
+        tooLarge = true;
+        chunks.length = 0;
+      } else if (!tooLarge) {
+        chunks.push(chunk);
       }
-      chunks.push(chunk);
+      if (size > HARD_LIMIT_BYTES) {
+        settled = true;
+        resolve("too_large");
+      }
     });
-    req.on("end", () => {
-      if (!done) resolve(Buffer.concat(chunks));
-    });
+    req.on("end", finish);
     req.on("error", (error) => {
-      if (!done) reject(error);
+      if (!settled) {
+        settled = true;
+        reject(error);
+      }
     });
   });
 }
@@ -72,6 +104,7 @@ export function payloadRepo(payload: unknown): string | undefined {
  */
 export function webhookHandler(options: WebhookHandlerOptions): (req: IncomingMessage, res: ServerResponse) => void {
   const repo = options.repo.toLowerCase();
+
   return (req, res) => {
     void (async () => {
       try {
@@ -80,19 +113,32 @@ export function webhookHandler(options: WebhookHandlerOptions): (req: IncomingMe
           reply(res, 405, { error: "method not allowed" });
           return;
         }
-        const pathname = new URL(req.url ?? "/", "http://localhost").pathname;
+        let pathname: string;
+        try {
+          pathname = new URL(req.url ?? "/", "http://localhost").pathname;
+        } catch {
+          reply(res, 400, { error: "bad request" });
+          return;
+        }
         if (pathname !== options.path) {
           reply(res, 404, { error: "not found" });
           return;
         }
-        const body = await readBody(req, MAX_BODY_BYTES);
-        if (body === "too_large") {
-          reply(res, 413, { error: "payload too large" });
-          req.destroy();
+        // Refuse obviously unsigned requests before buffering a body.
+        const signature = header(req, "x-hub-signature-256");
+        if (!signature || !SIGNATURE_SHAPE.test(signature.trim())) {
+          reply(res, 401, { error: "invalid signature" });
           return;
         }
-        const signature = req.headers["x-hub-signature-256"];
-        if (!verifySignature(options.secret, body, Array.isArray(signature) ? signature[0] : signature)) {
+        const body = await readBody(req, MAX_BODY_BYTES);
+        if (body === "too_large") {
+          reply(res, 413, { error: "payload too large" }, { connection: "close" });
+          // Stop reading eventually even if the client keeps sending.
+          const timer = setTimeout(() => req.destroy(), 1000);
+          timer.unref?.();
+          return;
+        }
+        if (!verifySignature(options.secret, body, signature)) {
           reply(res, 401, { error: "invalid signature" });
           return;
         }
@@ -103,7 +149,7 @@ export function webhookHandler(options: WebhookHandlerOptions): (req: IncomingMe
           reply(res, 400, { error: "invalid JSON" });
           return;
         }
-        const event = typeof req.headers["x-github-event"] === "string" ? req.headers["x-github-event"] : undefined;
+        const event = header(req, "x-github-event");
         if (event === "ping") {
           reply(res, 200, { ok: true });
           return;
@@ -113,8 +159,15 @@ export function webhookHandler(options: WebhookHandlerOptions): (req: IncomingMe
           reply(res, 202, { ok: true, ignored: true });
           return;
         }
+        // Every matching delivery wakes the poller. Wakes that arrive while a poll is running
+        // collapse into one queued poll, and re-deliveries are welcome: after a failed poll a
+        // GitHub "Redeliver" must be able to retry.
         reply(res, 202, { ok: true });
-        options.onWake(`webhook ${event}`);
+        try {
+          options.onWake(`webhook ${event}`);
+        } catch (error) {
+          options.log?.(`wake handler failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
       } catch (error) {
         options.log?.(`webhook handler error: ${error instanceof Error ? error.message : String(error)}`);
         if (!res.headersSent) reply(res, 500, { error: "internal error" });
@@ -132,12 +185,24 @@ export function startWebhookServer(
   log: (message: string) => void,
 ): Promise<Server> {
   const server = createServer(webhookHandler({ secret, repo, path: config.path, onWake, log }));
+  // Bound how long a client may take to send headers and body.
+  server.headersTimeout = 10_000;
+  server.requestTimeout = 20_000;
+  server.keepAliveTimeout = 5_000;
   return new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(config.port, config.host, () => {
-      server.removeListener("error", reject);
+    const onError = (error: Error) => {
+      server.removeListener("listening", onListening);
+      reject(error);
+    };
+    const onListening = () => {
+      server.removeListener("error", onError);
+      // Errors after startup (for example a bad socket) must not crash the server process.
+      server.on("error", (error: Error) => log(`webhook server error: ${error.message}`));
       resolve(server);
-    });
+    };
+    server.once("error", onError);
+    server.once("listening", onListening);
+    server.listen(config.port, config.host);
   });
 }
 

@@ -99,9 +99,18 @@ function normalizeRule(raw: unknown, index: number, defaultWorktree: boolean, us
   let without: string[] = [];
   if (obj.without !== undefined) {
     if (!Array.isArray(obj.without)) fail(`${where}.without must be an array of labels`);
-    without = [...new Set(obj.without.map((v, i) => text(v, `${where}.without[${i}]`)))];
+    const seen = new Set<string>();
+    for (const [i, value] of obj.without.entries()) {
+      const name = text(value, `${where}.without[${i}]`);
+      const key = name.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      without.push(name);
+    }
   }
-  if (without.includes(label)) fail(`${where}: "without" must not contain the rule's own label "${label}"`);
+  if (without.some((name) => name.toLowerCase() === label.toLowerCase())) {
+    fail(`${where}: "without" must not contain the rule's own label "${label}"`);
+  }
 
   let prompt: string | undefined;
   if (obj.prompt !== undefined) {
@@ -151,6 +160,12 @@ function normalizeWebhook(raw: unknown): WebhookConfig | false {
   return { port, host, path, secretEnv };
 }
 
+const MAX_POLL_MS = 24 * 60 * 60 * 1000;
+
+function isLoopback(hostname: string): boolean {
+  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]" || hostname === "::1";
+}
+
 export function normalizeConfig(raw: unknown): Config {
   if (raw === undefined || raw === null) fail("no options given; set repo and rules under the plugin's options");
   const obj = record(raw, "options");
@@ -164,6 +179,7 @@ export function normalizeConfig(raw: unknown): Config {
   const pollMs = obj.poll === undefined ? 60_000 : parseDurationMs(obj.poll);
   if (pollMs === undefined) fail('poll must be a duration such as "30s", "2m", 60, or false');
   if (pollMs !== false && pollMs < 5_000) fail("poll must be at least 5 seconds");
+  if (pollMs !== false && pollMs > MAX_POLL_MS) fail("poll must be at most 24 hours");
 
   const maxConcurrent = obj.maxConcurrent === undefined ? 1 : obj.maxConcurrent;
   if (typeof maxConcurrent !== "number" || !Number.isInteger(maxConcurrent) || maxConcurrent < 1) {
@@ -181,9 +197,25 @@ export function normalizeConfig(raw: unknown): Config {
   const defaultWorktree = bool(obj.worktree, "worktree", false);
   const usedIds = new Set<string>();
   const rules = obj.rules.map((rule, i) => normalizeRule(rule, i, defaultWorktree, usedIds));
+  if (stopLabel !== false) {
+    for (const [i, rule] of rules.entries()) {
+      if (rule.label.toLowerCase() === stopLabel.toLowerCase()) {
+        fail(`rules[${i}].label must not be the same as stopLabel "${stopLabel}": the rule could never start`);
+      }
+    }
+  }
 
   const tokenEnv = obj.tokenEnv === undefined ? "GITHUB_TOKEN" : text(obj.tokenEnv, "tokenEnv");
   const apiBase = (obj.apiBase === undefined ? "https://api.github.com" : text(obj.apiBase, "apiBase")).replace(/\/+$/, "");
+  let parsedBase: URL;
+  try {
+    parsedBase = new URL(apiBase);
+  } catch {
+    fail("apiBase must be a URL such as https://api.github.com");
+  }
+  if (parsedBase.protocol !== "https:" && !(parsedBase.protocol === "http:" && isLoopback(parsedBase.hostname))) {
+    fail("apiBase must use https (plain http is allowed only for localhost)");
+  }
 
   return {
     repo,
