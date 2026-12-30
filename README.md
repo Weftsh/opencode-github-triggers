@@ -40,13 +40,19 @@ Add the plugin to the `plugins` array in your `opencode.json`:
 }
 ```
 
-Before the package is published to npm, point `package` at a checkout or an absolute path:
+The package is not on npm yet, so use a git specifier with a pinned commit, or a local checkout:
+
+```json
+{ "package": "github:Weftsh/opencode-github-triggers#<commit>", "options": { "...": "..." } }
+```
 
 ```json
 { "package": "/absolute/path/to/opencode-github-triggers", "options": { "...": "..." } }
 ```
 
-`opencode plugin add <package>` installs a package and adds it to the global configuration; plugin options still go in the config entry shown above.
+The first time OpenCode loads a git-specifier package it installs it (a few seconds). To pre-install it, run `opencode plugin add github:Weftsh/opencode-github-triggers#<commit>`; that command adds a string entry to your global configuration, so use the object form above only in one config file to avoid listing the plugin twice.
+
+`opencode plugin add` also accepts npm package names once the package is published. Plugin options always go in the config entry shown above.
 
 ## Configuration
 
